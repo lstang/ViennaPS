@@ -32,6 +32,16 @@ graphify*
 
 # Local reference manuals (proprietary Silvaco/Synopsys docs, not for commit)
 Manual/
+# Text extracts derived from those manuals (same restriction)
+docs/athena_users1_clean.md
+docs/sprocess_ug_clean.md
+docs/athena_diffusion_section.md
+docs/sprocess_diffusion_section.md
+docs/sprocess_diffusion_key_sections.md
+docs/manual_capabilities_summary.md
+
+# Agent harness skill bundle (local tooling, not project source)
+.agents/
 
 # Build/run scratch logs
 *.log

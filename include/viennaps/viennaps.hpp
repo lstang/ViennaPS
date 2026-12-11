@@ -24,7 +24,6 @@
 
 #include <models/psAnalyticImplant.hpp>
 #include <models/psAnneal.hpp>
-#include <models/psAnalyticImplant.hpp>
 #include <models/psAnnealParams.hpp>
 #include <models/psAnnealSetup.hpp>
 #include <models/psCF4O2Etching.hpp>
