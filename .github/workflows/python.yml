@@ -94,6 +94,21 @@ jobs:
         if: ${{ matrix.os == 'windows-latest' && steps.vcpkg-installed-cache.outputs.cache-hit != 'true' }}
         shell: pwsh
         run: |
+          # gl2ps (a VTK dependency) is only published on geuz.org, which times
+          # out. vcpkg uses a file already in its downloads folder when the SHA512
+          # matches, so the identical tarball is taken from the MacPorts mirror;
+          # if that fails, vcpkg downloads as usual. Version and hash are those of
+          # the gl2ps port at VCPKG_COMMIT.
+          $gl2ps = "vcpkg/downloads/gl2ps-1.4.2.tgz"
+          $sha512 = "46652e1b3825ace61dbd77c4b0bf451e7671c248eb18bbd3369e2fac00056ea4cd5d2578561984313c239e3b02f78b9d9a76d963c935af65a13bc2abfc538620"
+          New-Item -ItemType Directory -Force -Path vcpkg/downloads | Out-Null
+          try {
+            Invoke-WebRequest -Uri "https://distfiles.macports.org/gl2ps/gl2ps-1.4.2.tgz" -OutFile $gl2ps
+            if ((Get-FileHash -Algorithm SHA512 $gl2ps).Hash -ne $sha512) { throw "unexpected SHA512" }
+          } catch {
+            Write-Warning "gl2ps mirror: $($_.Exception.Message)"
+            Remove-Item -Force -ErrorAction Ignore $gl2ps
+          }
           ./vcpkg/vcpkg install --triplet x64-windows
 
       - name: 🐍 Build and check Python Module (Windows)
@@ -117,7 +132,10 @@ jobs:
               --config-settings=cmake.define.VCPKG_TARGET_TRIPLET="x64-windows" `
               --config-settings=cmake.define.VCPKG_INSTALLED_DIR="$vcpkgInstalled" `
               --config-settings=cmake.define.VCPKG_MANIFEST_INSTALL=OFF
-            $cmakeExtra = "$cmakeExtra -DCPM_ViennaLS_SOURCE=$((Get-Location).Path)/_viennals"
+            # Forward slashes: CMake treats a backslash as an escape, so a raw
+            # Windows path like D:\a\ViennaPS fails to parse on '\a'.
+            $viennalsSource = (Get-Location).Path.Replace('\', '/')
+            $cmakeExtra = "$cmakeExtra -DCPM_ViennaLS_SOURCE=$viennalsSource/_viennals"
           }
           $env:CMAKE_ARGS = $cmakeExtra
           .\venv\Scripts\python -m pip install . --no-deps `
@@ -139,7 +157,7 @@ jobs:
             CMAKE_ARGS="${CMAKE_EXTRA}" ./venv/bin/pip install ./_viennals
             CMAKE_EXTRA="${CMAKE_EXTRA} -DCPM_ViennaLS_SOURCE=$(pwd)/_viennals"
           fi
-          CMAKE_ARGS="${CMAKE_EXTRA}" ./venv/bin/pip install . --no-deps
+          CMAKE_ARGS="${CMAKE_EXTRA}" ./venv/bin/pip install . --no-deps -v
           ./venv/bin/python -c "import viennaps; print(viennaps.__doc__)"
 
       - name: 🐍 Build and check Python Module (macOS)
@@ -256,6 +274,14 @@ jobs:
             cmake.define.VIENNAPS_VTK_RENDERING=ON
             cmake.define.USE_IPO=OFF
 
+      - name: 🔗 Required ViennaLS version
+        if: ${{ matrix.os != 'ubuntu-latest' }}
+        id: viennals
+        shell: bash
+        run: |
+          VIENNALS_VER=$(python -c "import re; print(re.search(r'ViennaLS>=([0-9.]+)', open('pyproject.toml').read()).group(1))")
+          echo "version=${VIENNALS_VER}" >> "$GITHUB_OUTPUT"
+
       - name: 🏗️ Build Wheels (Other)
         if: ${{ matrix.os != 'ubuntu-latest' }}
         run: python -m cibuildwheel --output-dir wheelhouse
@@ -264,8 +290,8 @@ jobs:
           CIBW_ARCHS_WINDOWS: auto64
           CIBW_ARCHS_MACOS: ${{ matrix.archs }}
           CIBW_BEFORE_TEST: >-
-            python -m pip install "ViennaLS>=5.8.3" ||
-            python -m pip install "git+https://github.com/ViennaTools/ViennaLS.git@v5.8.3#egg=ViennaLS"
+            python -m pip install "ViennaLS>=${{ steps.viennals.outputs.version }}" ||
+            python -m pip install "git+https://github.com/ViennaTools/ViennaLS.git@v${{ steps.viennals.outputs.version }}#egg=ViennaLS"
           CIBW_TEST_COMMAND: >-
             python -c "import viennaps;
             print(viennaps.__file__);

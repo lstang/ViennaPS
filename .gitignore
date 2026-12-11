@@ -24,6 +24,8 @@ output/
 *.ptx
 *.optixir
 .cache/
-modeldb/
+modeldb_backup_local/
 _viennals/
 3rdparty/
+graphify*
+AGENTS.md
