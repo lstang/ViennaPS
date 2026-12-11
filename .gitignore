@@ -26,9 +26,9 @@ output/
 .cache/
 modeldb_backup_local/
 _viennals/
-3rdparty/
 graphify*
-AGENTS.md
+
+3rdparty/
 
 # Local reference manuals (proprietary Silvaco/Synopsys docs, not for commit)
 Manual/

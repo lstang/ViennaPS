@@ -22,6 +22,7 @@
 #include <process/psProcess.hpp>
 #include <process/psSurfaceDiffusion.hpp>
 
+#include <models/psAnalyticImplant.hpp>
 #include <models/psAnneal.hpp>
 #include <models/psAnalyticImplant.hpp>
 #include <models/psAnnealParams.hpp>
