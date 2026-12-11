@@ -778,3 +778,61 @@ This table maps the diffusion/anneal features described in the original manuals 
 **2. Inline Execution** – Execute tasks in this session using `superpowers:executing-plans`, batch execution with checkpoints for review.
 
 **Which approach?**
+
+## Deviations from plan (2026-12-11)
+
+The plan sketches several APIs that do not exist in the implemented
+`fields/` layer. The shipped `include/viennaps/models/psDiffusion.hpp` was
+built against the actual headers (brief read as authoritative). Corrections:
+
+- **The engine owns mesh and solve, not `DiffusionPhysics`.** The plan's
+  `DiffusionPhysics::setMesh/solve/setBoundaryCondition` never existed:
+  `DiffusionPhysics` is a plain species/model/BC/temperature registry;
+  `DiffusionEngine<NumericType, D>` owns the MFEM mesh, FE space, initial
+  conditions, and `solve(tStart, tEnd, dtMax)`.
+- **`engine->setPhysics(physics)`, not `attachPhysics`.**
+- **Boundary conditions are `addNeumannBC/addDirichletBC/addRobinBC`** on
+  `DiffusionPhysics`, with the boundary named `"all"` or a boundary
+  attribute index as a string. Name-based lookup (`"top"`, `"bottom"`)
+  is not supported and was not invented.
+- **`LevelSetToMeshConverter::convert(Domain)` takes no resolution
+  argument**; element size derives from the domain grid (`gridDelta`).
+  It returns a `LevelSetToMeshResult{mesh, attributes}` (move-only).
+- **Temperature is kelvin** (plan sketched a Celsius `setTemperature`);
+  `Diffusion::setTemperature` forwards to `physics_.setTemperature` and is
+  documented as kelvin.
+- **`PhysicsField` is a separate stack and is not written to.** The plan's
+  `PhysicsField::getField` does not exist. `PhysicsField` backs
+  `psBasicDiffusion`/`BandLimitedSolver` on its own mesh; copying raw
+  grid-function DOFs between the engine mesh and the field mesh would be
+  silently wrong, so results are exposed from the model itself
+  (`getDose`, `getSolution`) and per-species doses go into
+  `processMetaData` (`DiffusionDose_<species>`, copied by `Process::apply`
+  into the domain at `MetaDataLevel::PROCESS`).
+- **Test registration uses `viennaps_add_executable`** in
+  `tests/diffusion/CMakeLists.txt` (plus `add_dependencies(ViennaPS_Tests …)`
+  and `add_test`), not the plan's raw `add_executable(… ${VIENNAPS_LIBRARIES})`.
+- **`psOxidationStrategy` now calls `initialize`/`finalize`** around
+  `applyModel` and advances `context.processTime` on return: own-physics
+  models run the whole process inside `applyModel` and need the total
+  duration. `psOxidation` overrides only `applyModel`, so its behaviour is
+  unchanged (inherited no-op lifecycle).
+
+## Limitation found while implementing (2026-12-11)
+
+The converted mesh spans the level-set data, and a ViennaLS growth axis is
+one cell each side of the surface: `DomainSetup` fixes that axis to
+`+-gridDelta` with `INFINITE_BOUNDARY`, so `LevelSetToMeshConverter` yields a
+slab (measured: `x=[-2,2]`, `y=[-0.05,0.05]`, `NE=320`, `gridDelta=0.05` for
+`MakePlane(0.05, 4.0, 0.0)`). Declaring a finite growth axis through
+`DomainSetup(bounds, bcs, gridDelta)` and then inserting a substrate with the
+4-argument `MakePlane` is **not** a workaround: `viennals::MakeGeometry` never
+returns on a `REFLECTIVE` growth axis (observed hang, no error).
+
+Consequence: `psDiffusion` conserves dose and reproduces `dm2 = 2·D·t` on the
+resolved axes (test: `relErr(dose)=3e-14`, `relErr(dm2)=2.5e-6`), but a
+depth-resolved dopant profile cannot be represented through this path yet.
+Closing it needs either level-set data that spans the depth (for example an
+implant written into the level-set grid) or a converter that accepts explicit
+per-axis extents together with `MakeGeometry` support for a finite growth
+axis. Tracked in `docs/GAP_ANALYSIS.md` §4.3.

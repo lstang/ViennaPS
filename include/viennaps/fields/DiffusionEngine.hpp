@@ -103,6 +103,7 @@
 #include "SolutionTransfer.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -183,7 +184,7 @@ public:
     ensureSpeciesGrids();
   }
 
-  /// Set a uniform initial concentration for species `name`. Allocates the
+  /// Set a uniform concentration for species `name`. Allocates the
   /// per-species GridFunction if needed (so `initializeSpecies` can be
   /// called in any order, before or after `setPhysics`).
   void initializeSpecies(const std::string &name, NumericType value) {
@@ -192,6 +193,24 @@ public:
           "DiffusionEngine::initializeSpecies: call setMesh first");
     auto *gf = ensureSpecies(name);
     *gf = static_cast<mfem::real_t>(value);
+  }
+
+  /// Project a spatially varying initial condition `f` (evaluated at
+  /// physical coordinates) onto the species' GridFunction via nodal
+  /// interpolation (`mfem::FunctionCoefficient` + `ProjectCoefficient`).
+  /// Allocates the per-species GridFunction if needed; call `setMesh`
+  /// first.
+  void
+  initializeSpecies(const std::string &name,
+                    const std::function<NumericType(const mfem::Vector &)> &f) {
+    if (!fes_)
+      throw std::runtime_error(
+          "DiffusionEngine::initializeSpecies: call setMesh first");
+    auto *gf = ensureSpecies(name);
+    mfem::FunctionCoefficient coef([&f](const mfem::Vector &x) {
+      return static_cast<mfem::real_t>(f(x));
+    });
+    gf->ProjectCoefficient(coef);
   }
 
   /// When true, reassemble M/K/R every time step (Picard for nonlinear D).
