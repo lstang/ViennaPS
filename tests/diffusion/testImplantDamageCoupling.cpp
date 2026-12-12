@@ -3,8 +3,13 @@
 #include <fields/DiffusionEngine.hpp>
 #include <fields/DiffusionPhysics.hpp>
 #include <fields/ImplantDamageCoupler.hpp>
+#include <models/psDiffusion.hpp>
 #include <models/psMCBcaImplant.hpp>
+#include <psDomain.hpp>
 #include <vcTestAsserts.hpp>
+
+#include <geometries/psMakePlane.hpp>
+#include <process/psProcess.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -131,6 +136,144 @@ void TestImplantDamageSeeding() {
   }
 }
 
+// Test 3: the full `implant -> anneal` process path. A deterministic BCA
+// run is seeded into a `viennaps::Diffusion` process step via
+// `seedFromBca`, placed physically along the depth axis (surface at y = 0,
+// substrate at negative y), dose-conserving, and annealed through
+// `Process::apply()` with the TED pair model active.
+void TestProcessStepImplantSeeding() {
+  auto domain = viennaps::Domain<double, 2>::New();
+  MakePlane<double, 2>(domain, /*gridDelta=*/0.05, /*xExtent=*/4.0,
+                       /*yExtent=*/0.0, /*baseHeight=*/0.0,
+                       /*periodic=*/false, Material::Si)
+      .apply();
+
+  MCBcaEngine<double> bca;
+  bca.params().energyKeV = 10;
+  bca.params().dose = 1e13;
+  bca.params().nIons = 64;
+  bca.params().nDepth = 64;
+  bca.params().seed = 42;
+  const MCBcaResult<double> result = bca.run();
+  std::cout << "[process-seeding] depthMax=" << result.depthMax << "\n";
+
+  const auto sum = [](const std::vector<double> &v) {
+    return std::accumulate(v.begin(), v.end(), 0.0);
+  };
+  const double dopantDose = sum(result.dopant);
+  const double iDoseSeed = sum(result.interstitial);
+  const double vDoseSeed = sum(result.vacancy);
+  VC_TEST_ASSERT(dopantDose > 0.0);
+  VC_TEST_ASSERT(result.depthMax > 0.0 && result.depthMax < 1.0);
+
+  // widthY = RMS spread of the concentration along the DEPTH axis (y in
+  // 2D), sqrt(sum w (y-ybar)^2 / sum w) over vertex dofs (order-1 H1
+  // nodal basis). The seed is extruded laterally, so only the depth axis
+  // carries implant physics.
+  auto widthY = [&](const mfem::ParGridFunction &gf) {
+    const mfem::Mesh *m = gf.ParFESpace()->GetMesh();
+    const int n = gf.Size();
+    double total = 0.0, sy = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double w = static_cast<double>(gf(i));
+      total += w;
+      sy += w * m->GetVertex(i)[1];
+    }
+    double vy = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double w = static_cast<double>(gf(i));
+      const double y = m->GetVertex(i)[1];
+      vy += w * (y - sy / total) * (y - sy / total);
+    }
+    return std::sqrt(vy / total);
+  };
+  auto depthCentroid = [&](const mfem::ParGridFunction &gf) {
+    const mfem::Mesh *m = gf.ParFESpace()->GetMesh();
+    const int n = gf.Size();
+    double total = 0.0, sy = 0.0;
+    for (int i = 0; i < n; ++i) {
+      const double w = static_cast<double>(gf(i));
+      total += w;
+      sy += w * m->GetVertex(i)[1];
+    }
+    return sy / total; // substrate centroid is at negative y (depth axis)
+  };
+
+  // withTed: full implant-damage coupling (TED pair + defect transport).
+  // Baseline (withTed=false): dopant only, plain constant diffusivity
+  // D_pair with NO interstitial supersaturation — the clean no-damage
+  // comparison for the same seed and duration.
+  auto runAnneal = [&](double t, bool withTed) {
+    auto model = SmartPointer<Diffusion<double, 2>>::New();
+    model->setMeshBounds({-2.0, 2.0, -1.0, 0.0});
+    if (withTed) {
+      model->seedFromBca(result);
+      model->addModel(ImplantDamageCoupler<double>::makeTedPair(
+          "Dopant", "Interstitial", /*D_pair=*/1e-10, /*C_Ieq=*/1e10));
+      model->addModel(ImplantDamageCoupler<double>::makeDefectTransport(
+          "Interstitial", /*D0=*/1e-8, /*Ea_eV=*/0.0));
+      model->addModel(ImplantDamageCoupler<double>::makeDefectTransport(
+          "Vacancy", /*D0=*/1e-8, /*Ea_eV=*/0.0));
+    } else {
+      model->seedDepthProfile("Dopant", result.dopant, result.depthMax);
+      model->addConstantDiffusion("Dopant", /*D0=*/1e-10, /*Ea_eV=*/0.0);
+    }
+    model->setTemperature(1273.0);
+    model->setTimeStep(1e3);
+    Process<double, 2> process(domain, model, t);
+    process.apply();
+    return model;
+  };
+
+  const double t = 1e4;
+  auto model = runAnneal(t, true);
+  const double doseAfter = model->getDose("Dopant");
+  const double iDose = model->getDose("Interstitial");
+  const double vDose = model->getDose("Vacancy");
+  const double centroid = depthCentroid(model->getSolution("Dopant"));
+  const double wT = widthY(model->getSolution("Dopant"));
+
+  auto model2 = runAnneal(2.0 * t, true);
+  const double w2T = widthY(model2->getSolution("Dopant"));
+
+  auto modelNoDamage = runAnneal(t, false);
+  const double wNoDamage = widthY(modelNoDamage->getSolution("Dopant"));
+
+  const double Rp = 10.0 * 0.0085 + 0.01; // model's projected range at 10 keV
+  const double relGrowth = (w2T - wT) / wT;
+  std::cout << "[process-seeding] dopantDose seeded=" << dopantDose
+            << " after=" << doseAfter
+            << " relErr=" << std::abs(doseAfter - dopantDose) / dopantDose
+            << "\n";
+  std::cout << "[process-seeding] depthCentroid(y)=" << centroid
+            << " (Rp=" << Rp << ", -depthMax=" << -result.depthMax << ")\n";
+  std::cout << "[process-seeding] widthY t=" << wT << " 2t=" << w2T
+            << " relGrowth=" << relGrowth << "\n";
+  std::cout << "[process-seeding] widthY with-damage=" << wT
+            << " no-damage=" << wNoDamage << " ratio=" << wT / wNoDamage
+            << "\n";
+  std::cout << "[process-seeding] I dose seeded=" << iDoseSeed
+            << " after=" << iDose << "  V dose seeded=" << vDoseSeed
+            << " after=" << vDose << "\n";
+
+  // (a) dose conservation is exact after the integral-restoring rescale.
+  VC_TEST_ASSERT(std::abs(doseAfter - dopantDose) / dopantDose < 1e-9);
+  // (b) the profile sits in the substrate, within the physical range.
+  VC_TEST_ASSERT(centroid > -result.depthMax);
+  VC_TEST_ASSERT(centroid < 0.0);
+  // (c) TED (interstitial supersaturation from the seeded damage) broadens
+  // the dopant profile along the depth axis: measurable growth at 2t.
+  VC_TEST_ASSERT(w2T > wT * 1.001);
+  // (c2) the discriminating check: implant damage accelerates the anneal —
+  // width with the TED pair active exceeds the no-damage baseline.
+  VC_TEST_ASSERT(wT > wNoDamage * 1.001);
+  // (d) defect doses survive the solve (zero-flux boundaries).
+  VC_TEST_ASSERT(iDose > 0.0);
+  VC_TEST_ASSERT(vDose > 0.0);
+  VC_TEST_ASSERT(std::abs(iDose - iDoseSeed) / iDoseSeed < 1e-6);
+  VC_TEST_ASSERT(std::abs(vDose - vDoseSeed) / vDoseSeed < 1e-6);
+}
+
 #endif // VIENNAPS_HAS_MFEM
 
 } // namespace viennacore
@@ -139,6 +282,7 @@ int main() {
 #ifdef VIENNAPS_HAS_MFEM
   try {
     viennacore::TestImplantDamageSeeding();
+    viennacore::TestProcessStepImplantSeeding();
     std::cout << "All implant damage coupling tests passed.\n";
     return 0;
   } catch (const std::exception &ex) {

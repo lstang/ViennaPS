@@ -16,16 +16,15 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <string>
 #include <utility>
 #include <vector>
-#include <memory>
 
 namespace viennaps {
 
-template <class NumericType>
-struct MCBcaResult {
+template <class NumericType> struct MCBcaResult {
   std::vector<NumericType> dopant;
   std::vector<NumericType> interstitial;
   std::vector<NumericType> vacancy;
@@ -33,11 +32,13 @@ struct MCBcaResult {
   std::vector<NumericType> amorphousFraction;
   NumericType totalCascadePairs = 0;
   NumericType channeledFraction = 0;
+  /// Implant range extent in micrometres, measured from the surface. Bin i
+  /// of the profiles covers [i*dz, (i+1)*dz) with dz = depthMax / N.
+  NumericType depthMax = 0;
 };
 
 /// Pure BCA engine (no Domain dependency) — used by process model and tests.
-template <class NumericType>
-class MCBcaEngine {
+template <class NumericType> class MCBcaEngine {
 public:
   struct Params {
     NumericType energyKeV = 50;
@@ -53,9 +54,9 @@ public:
 
   explicit MCBcaEngine(Params p = {}) : params_(std::move(p)) {}
 
-  void setParams(const Params& p) { params_ = p; }
-  Params& params() { return params_; }
-  const Params& getParams() const { return params_; }
+  void setParams(const Params &p) { params_ = p; }
+  Params &params() { return params_; }
+  const Params &getParams() const { return params_; }
 
   MCBcaResult<NumericType> run() const {
     MCBcaResult<NumericType> out;
@@ -66,10 +67,13 @@ public:
     out.nuclearDeposition.assign(N, 0);
     out.amorphousFraction.assign(N, 0);
 
-    const NumericType tiltRad = params_.tiltDeg * NumericType(3.141592653589793 / 180.0);
+    const NumericType tiltRad =
+        params_.tiltDeg * NumericType(3.141592653589793 / 180.0);
     const NumericType cosT = std::max(NumericType(0.15), std::cos(tiltRad));
-    NumericType Rp = params_.energyKeV * NumericType(0.0085) * cosT + NumericType(0.01);
-    NumericType dRp = params_.energyKeV * NumericType(0.0035) + NumericType(0.005);
+    NumericType Rp =
+        params_.energyKeV * NumericType(0.0085) * cosT + NumericType(0.01);
+    NumericType dRp =
+        params_.energyKeV * NumericType(0.0035) + NumericType(0.005);
 
     NumericType channelGain = NumericType(1);
     NumericType channelFrac = NumericType(0);
@@ -99,12 +103,14 @@ public:
     std::normal_distribution<double> G(0.0, 1.0);
 
     const int nIons = std::max(16, params_.nIons);
-    const NumericType dosePerIon = params_.dose / static_cast<NumericType>(nIons);
+    const NumericType dosePerIon =
+        params_.dose / static_cast<NumericType>(nIons);
     NumericType cascadePairs = 0;
 
     const NumericType Ed = NumericType(15);
-    const NumericType nuclearFraction =
-        (params_.crystalMode == "amorphous") ? NumericType(0.55) : NumericType(0.45);
+    const NumericType nuclearFraction = (params_.crystalMode == "amorphous")
+                                            ? NumericType(0.55)
+                                            : NumericType(0.45);
 
     for (int ion = 0; ion < nIons; ++ion) {
       const bool channeled = (U(rng) < static_cast<double>(channelFrac));
@@ -115,10 +121,11 @@ public:
       zStop = std::max(NumericType(0), zStop);
 
       NumericType zNuc = zStop * NumericType(0.82);
-      NumericType Enuc = params_.energyKeV * NumericType(1000) * nuclearFraction;
+      NumericType Enuc =
+          params_.energyKeV * NumericType(1000) * nuclearFraction;
 
-      NumericType nPairs =
-          std::max(NumericType(1), Enuc / (NumericType(2) * Ed) * NumericType(0.01));
+      NumericType nPairs = std::max(
+          NumericType(1), Enuc / (NumericType(2) * Ed) * NumericType(0.01));
       nPairs *= NumericType(0.7 + 0.6 * U(rng));
       cascadePairs += nPairs * dosePerIon;
 
@@ -142,25 +149,30 @@ public:
     }
 
     NumericType maxNuc = 0;
-    for (auto v : out.nuclearDeposition) maxNuc = std::max(maxNuc, v);
-    const NumericType amorphThresh = std::max(maxNuc * NumericType(0.35), NumericType(1));
+    for (auto v : out.nuclearDeposition)
+      maxNuc = std::max(maxNuc, v);
+    const NumericType amorphThresh =
+        std::max(maxNuc * NumericType(0.35), NumericType(1));
     for (int i = 0; i < N; ++i) {
       out.amorphousFraction[i] =
           std::min(NumericType(1), out.nuclearDeposition[i] / amorphThresh);
     }
 
     out.totalCascadePairs = cascadePairs;
+    out.depthMax = depthMax;
 
-    std::cout << "[MCBcaEngine] ions=" << nIons << " mode=" << params_.crystalMode
+    std::cout << "[MCBcaEngine] ions=" << nIons
+              << " mode=" << params_.crystalMode
               << " channel=" << params_.channelAxis
               << " channeledFrac=" << out.channeledFraction
-              << " cascadePairs=" << out.totalCascadePairs
-              << " dopantDose~" << params_.dose << "\n";
+              << " depthMax=" << depthMax
+              << " cascadePairs=" << out.totalCascadePairs << " dopantDose~"
+              << params_.dose << "\n";
     return out;
   }
 
-  static void injectIntoField(PhysicsField<NumericType>& field,
-                              const MCBcaResult<NumericType>& r) {
+  static void injectIntoField(PhysicsField<NumericType> &field,
+                              const MCBcaResult<NumericType> &r) {
     field.injectImplantProfile("Dopant", r.dopant);
     field.injectImplantProfile("Interstitial", r.interstitial);
     field.injectImplantProfile("Vacancy", r.vacancy);
@@ -175,8 +187,7 @@ private:
 };
 
 /// Lightweight process-facing wrapper (field-only; no LS Domain required).
-template <class NumericType, int D = 2>
-class MCBcaImplant {
+template <class NumericType, int D = 2> class MCBcaImplant {
 public:
   MCBcaImplant() = default;
 
@@ -184,8 +195,8 @@ public:
   void setDose(NumericType d) { eng_.params().dose = d; }
   void setTilt(NumericType t) { eng_.params().tiltDeg = t; }
   void setRotation(NumericType r) { eng_.params().rotationDeg = r; }
-  void setCrystalMode(const std::string& m) { eng_.params().crystalMode = m; }
-  void setChannelAxis(const std::string& a) { eng_.params().channelAxis = a; }
+  void setCrystalMode(const std::string &m) { eng_.params().crystalMode = m; }
+  void setChannelAxis(const std::string &a) { eng_.params().channelAxis = a; }
   void setNumIons(int n) { eng_.params().nIons = n; }
   void setSeed(unsigned s) { eng_.params().seed = s; }
 
@@ -193,14 +204,14 @@ public:
     field_ = std::move(field);
   }
 
-  MCBcaResult<NumericType> applyFieldOnly(PhysicsField<NumericType>& field) {
+  MCBcaResult<NumericType> applyFieldOnly(PhysicsField<NumericType> &field) {
     auto result = eng_.run();
     MCBcaEngine<NumericType>::injectIntoField(field, result);
     lastResult_ = result;
     return result;
   }
 
-  const MCBcaResult<NumericType>& getLastResult() const { return lastResult_; }
+  const MCBcaResult<NumericType> &getLastResult() const { return lastResult_; }
 
 private:
   MCBcaEngine<NumericType> eng_;

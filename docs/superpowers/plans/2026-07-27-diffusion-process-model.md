@@ -850,3 +850,24 @@ conservation and `dm2 = 2·D·t` within tolerance) and used by
 `examples/diffusionAnneal`. What remains: the level-set band itself is still
 only one cell deep along the growth axis, so dopant seeds must be written as
 initial conditions on the declared mesh — not as level-set data.
+
+## Implant seeding (2026-12-11)
+
+The process step now seeds BCA implant profiles directly as FEM initial
+conditions: `Diffusion::seedFromBca` (species "Dopant"/"Interstitial"/
+"Vacancy" from an `MCBcaResult`) and the general `Diffusion::seedDepthProfile`
+validate the profile, register the species, and `applyModel` projects the
+depth function onto the converted mesh — depth = `-(x(D-1))`, surface at 0,
+substrate negative, bin `i` centred at `(i+0.5)*dz` with
+`dz = depthMax/profile.size()`, linear interpolation between bin centres —
+then rescales the field so `getIntegral` equals `sum(profile)` exactly
+(dose conservation). `applyModel` throws if `setMeshBounds` was not called,
+if the declared depth extent is smaller than a seed's `depthMax` (no silent
+truncation), or if a species has both a seed and a function/uniform/Gaussian
+initial condition. `MCBcaResult` now carries `depthMax`.
+`ImplantDamageCoupler::seedFromBca` remains available for direct engine use,
+but its `projectIntegralPreserving` path interpolates samples along the dof
+index, which is not the depth axis on a 2D/3D mesh — the process step does
+the physical mapping instead. Verified by `testImplantDamageCoupling`
+(scenario 3: dose `relErr < 1e-9`, negative depth centroid inside
+`-depthMax`, TED broadening at 2t, defect doses conserved).

@@ -213,6 +213,16 @@ public:
     gf->ProjectCoefficient(coef);
   }
 
+  /// Multiply a species' concentrations by `factor` (e.g. to restore the
+  /// integral of a projected profile to its analytic dose).
+  void scaleSpecies(const std::string &name, NumericType factor) {
+    if (!fes_)
+      throw std::runtime_error(
+          "DiffusionEngine::scaleSpecies: call setMesh first");
+    auto *gf = ensureSpecies(name);
+    *gf *= static_cast<mfem::real_t>(factor);
+  }
+
   /// When true, reassemble M/K/R every time step (Picard for nonlinear D).
   void setPicardReassembly(bool on) { picardReassembly_ = on; }
   bool picardReassembly() const { return picardReassembly_; }

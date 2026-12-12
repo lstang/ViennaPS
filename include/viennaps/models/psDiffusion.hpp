@@ -45,9 +45,31 @@
 /// `applyModel` is a no-op that logs a warning; use psBasicDiffusion as the
 /// non-MFEM fallback. Species registration rejects duplicates with
 /// `std::runtime_error` (fail loudly rather than silently ignore).
+///
+/// \section implant-seeding Implant seeding
+///
+/// `seedFromBca` / `seedDepthProfile` turn a BCA implant result into the
+/// FEM initial conditions for an anneal. The `D-1` coordinate (y in 2D, z
+/// in 3D) is the depth axis: the surface sits at coordinate 0 and the
+/// substrate extends into NEGATIVE coordinates, so a sample's physical
+/// depth is `-(x(D-1))`. Profile index `i` of a seed covers the physical
+/// bin `[i*dz, (i+1)*dz)` with `dz = depthMax / profile.size()`, centred at
+/// `(i + 0.5) * dz`; samples are linearly interpolated between bin centres
+/// and the profile is zero outside `[0, depthMax)`. The projected field is
+/// rescaled so `engine_->getIntegral(species)` equals `sum(profile)`
+/// exactly (dose conservation). Because a truncated seed would break that
+/// invariant, `applyModel` refuses to run when `setMeshBounds` was not
+/// called, or when the declared depth extent along the depth axis is
+/// smaller than a seed's `depthMax`. A species may carry exactly one
+/// source of initial data: combining a depth seed with
+/// `setInitialCondition` / `setUniformInitialCondition` /
+/// `setGaussianInitialCondition` throws. `seedFromBca` seeds the species
+/// names "Dopant", "Interstitial" and "Vacancy" (the same convention as
+/// `ImplantDamageCoupler::seedFromBca`).
 
 #include "../fields/DiffusionPhysics.hpp"
 #include "../process/psProcessModel.hpp"
+#include "psMCBcaImplant.hpp"
 
 #include <vcLogger.hpp>
 
@@ -94,6 +116,54 @@ public:
   void setMeshBounds(const std::array<NumericType, 2 * D> &bounds) {
     meshBounds_ = bounds;
     meshBoundsSet_ = true;
+  }
+
+  /// Seed `species` from a 1D depth profile. Profile index `i` covers the
+  /// physical bin `[i*dz, (i+1)*dz)` with `dz = depthMax /
+  /// profile.size()`, measured from the surface along the depth axis
+  /// (`-(x(D-1))`; substrate at negative coordinates). `applyModel`
+  /// projects this profile onto the mesh (linear interpolation between bin
+  /// centres, zero outside `[0, depthMax)`) and rescales it so the
+  /// integrated dose equals `sum(profile)`. Validates the inputs and
+  /// registers the species if not yet known.
+  void seedDepthProfile(const std::string &species,
+                        const std::vector<NumericType> &profile,
+                        NumericType depthMax) {
+    if (profile.empty())
+      throw std::runtime_error("Diffusion::seedDepthProfile: profile for '" +
+                               species + "' is empty");
+    if (!(depthMax > NumericType(0)))
+      throw std::runtime_error("Diffusion::seedDepthProfile: depthMax for '" +
+                               species + "' must be positive");
+    for (const auto &v : profile) {
+      if (!std::isfinite(v) || v < NumericType(0))
+        throw std::runtime_error("Diffusion::seedDepthProfile: profile for '" +
+                                 species +
+                                 "' contains a negative or non-finite sample");
+    }
+    if (std::find(species_.begin(), species_.end(), species) ==
+        species_.end()) {
+      species_.push_back(species);
+      physics_.addSpecies(species);
+    }
+    for (const auto &seed : depthSeeds_) {
+      if (seed.species == species)
+        throw std::runtime_error("Diffusion::seedDepthProfile: species '" +
+                                 species + "' already has a depth seed");
+    }
+    depthSeeds_.push_back({species, profile, depthMax});
+  }
+
+  /// Seed the "Dopant", "Interstitial" and "Vacancy" species from a BCA
+  /// implant result (empty profiles are skipped). Same species convention
+  /// as `ImplantDamageCoupler::seedFromBca`.
+  void seedFromBca(const MCBcaResult<NumericType> &result) {
+    if (!result.dopant.empty())
+      seedDepthProfile("Dopant", result.dopant, result.depthMax);
+    if (!result.interstitial.empty())
+      seedDepthProfile("Interstitial", result.interstitial, result.depthMax);
+    if (!result.vacancy.empty())
+      seedDepthProfile("Vacancy", result.vacancy, result.depthMax);
   }
 
   /// Generic entry point: register any diffusion kernel from
@@ -269,9 +339,60 @@ public:
     engine_->setPhysics(physics_);
     engine_->setMesh(std::move(result.mesh), meshAttributes_);
 
+    // Fail fast on depth seeds: seeding requires an explicitly declared
+    // box, and a mesh shallower than a seed's depthMax would silently
+    // truncate the profile and break the dose invariant.
+    if (!depthSeeds_.empty() && !meshBoundsSet_)
+      throw std::runtime_error(
+          "Diffusion::applyModel: depth seeds require setMeshBounds "
+          "(the depth axis must be declared explicitly)");
+    for (const auto &seed : depthSeeds_) {
+      if (initialConditions_.count(seed.species))
+        throw std::runtime_error(
+            "Diffusion::applyModel: species '" + seed.species +
+            "' has both a depth seed and a function/uniform/gaussian "
+            "initial condition; use exactly one source of initial data");
+      const NumericType declaredDepth =
+          std::abs(meshBounds_[2 * (D - 1) + 1] - meshBounds_[2 * (D - 1)]);
+      if (seed.depthMax > declaredDepth)
+        throw std::runtime_error(
+            "Diffusion::applyModel: depth seed for species '" + seed.species +
+            "' requires depth " +
+            std::to_string(static_cast<double>(seed.depthMax)) +
+            " but the declared mesh depth is only " +
+            std::to_string(static_cast<double>(declaredDepth)) +
+            "; enlarge setMeshBounds along the depth axis");
+    }
+
     for (const auto &sp : species_) {
-      auto it = initialConditions_.find(sp);
-      if (it != initialConditions_.end()) {
+      const DepthSeed *seed = nullptr;
+      for (const auto &s : depthSeeds_)
+        if (s.species == sp) {
+          seed = &s;
+          break;
+        }
+      if (seed != nullptr) {
+        const auto &prof = seed->profile;
+        const NumericType dz =
+            seed->depthMax / static_cast<NumericType>(prof.size());
+        const NumericType depthMax = seed->depthMax;
+        engine_->initializeSpecies(sp, [&prof, dz,
+                                        depthMax](const mfem::Vector &x) {
+          const NumericType depth = -static_cast<NumericType>(x(D - 1));
+          if (depth < NumericType(0) || depth >= depthMax)
+            return NumericType(0);
+          NumericType t = depth / dz - NumericType(0.5);
+          t = std::max(NumericType(0),
+                       std::min(static_cast<NumericType>(prof.size() - 1), t));
+          const std::size_t i0 = static_cast<std::size_t>(t);
+          const std::size_t i1 =
+              std::min(i0 + 1, static_cast<std::size_t>(prof.size() - 1));
+          const NumericType w =
+              t - static_cast<NumericType>(static_cast<std::size_t>(t));
+          return prof[i0] * (NumericType(1) - w) + prof[i1] * w;
+        });
+      } else if (auto it = initialConditions_.find(sp);
+                 it != initialConditions_.end()) {
         auto &f = it->second;
         engine_->initializeSpecies(sp, [&f](const mfem::Vector &x) {
           std::array<NumericType, D> p;
@@ -282,6 +403,23 @@ public:
       } else {
         engine_->initializeSpecies(sp, NumericType(0));
       }
+    }
+
+    // Dose conservation: restore the integral of each projected depth
+    // profile to its analytic sum(profile).
+    for (const auto &seed : depthSeeds_) {
+      NumericType targetDose = NumericType(0);
+      for (const auto &v : seed.profile)
+        targetDose += v;
+      const NumericType integral = engine_->getIntegral(seed.species);
+      if (!(integral > NumericType(0)))
+        throw std::runtime_error(
+            "Diffusion::applyModel: projected depth seed for species '" +
+            seed.species + "' has a non-positive integral (" +
+            std::to_string(static_cast<double>(integral)) +
+            "); cannot restore the seeded dose of " +
+            std::to_string(static_cast<double>(targetDose)));
+      engine_->scaleSpecies(seed.species, targetDose / integral);
     }
 
     engine_->solve(NumericType(0), processTime_, dtMax_);
@@ -350,6 +488,15 @@ private:
   NumericType appliedDuration_ = NumericType(0);
   std::array<NumericType, 2 * D> meshBounds_{};
   bool meshBoundsSet_ = false;
+
+  /// 1D depth profile seed: bin i covers [i*dz, (i+1)*dz) along the depth
+  /// axis, dz = depthMax / profile.size(), measured from the surface.
+  struct DepthSeed {
+    std::string species;
+    std::vector<NumericType> profile;
+    NumericType depthMax;
+  };
+  std::vector<DepthSeed> depthSeeds_;
 
 #ifdef VIENNAPS_HAS_MFEM
   // Declaration order matters: the engine keeps a pointer to
