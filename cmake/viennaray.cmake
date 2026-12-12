@@ -14,7 +14,7 @@
 # 0 after; full ctest suite 44/44 with it.
 #
 # Remove this call (and cmake/patches/viennaray-4.5.0-omp-reduction.patch) once ViennaRay carries
-# the fix upstream.
+# the fix upstream. Upstream-ready patch + PR/issue text: docs/upstream/viennaray-omp-reduction/.
 # --------------------------------------------------------------------------------------------------------
 function(viennaps_patch_viennaray_openmp_reduction VIENNARAY_SOURCE_DIR)
   set(_viennaray_kernel

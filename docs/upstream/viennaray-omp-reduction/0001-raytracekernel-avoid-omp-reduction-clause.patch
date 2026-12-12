@@ -1,0 +1,73 @@
+diff --git a/include/viennaray/rayTraceKernel.hpp b/include/viennaray/rayTraceKernel.hpp
+index 6819acb..c28ebc5 100644
+--- a/include/viennaray/rayTraceKernel.hpp
++++ b/include/viennaray/rayTraceKernel.hpp
+@@ -69,13 +69,29 @@ public:
+       }
+     }
+ 
++    // Per-thread statistics, accumulated in the parallel region and aggregated
++    // after it. Deliberately avoids an OpenMP reduction clause on this split
++    // parallel region: with MSVC's LLVM-based OpenMP runtime (libomp140,
++    // /openmp:llvm) the reduction finalization mis-identifies threads and the
++    // process aborts with "OMP: Error #132: Thread identifier invalid" when
++    // the team spans all hardware threads.
++    struct ThreadStats {
++      size_t geoHits = 0;
++      size_t nonGeoHits = 0;
++      size_t particleHits = 0;
++      size_t totalTraces = 0;
++      size_t totalBoundaryHits = 0;
++      size_t totalReflections = 0;
++      size_t totalBackfaceHits = 0;
++      size_t totalDiskHits = 0;
++      size_t raysTerminated = 0;
++    };
++    std::vector<ThreadStats> threadCounters(numThreads);
++
+     Timer timer;
+     timer.start();
+ 
+-#pragma omp parallel reduction(                                                \
+-        + : geoHits, nonGeoHits, particleHits, totalTraces, totalBoundaryHits, \
+-            totalReflections, totalBackfaceHits, raysTerminated,               \
+-            totalDiskHits) shared(threadLocalData)
++#pragma omp parallel shared(threadLocalData, threadCounters)
+     {
+       alignas(128) auto rayHit =
+           RTCRayHit{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+@@ -83,6 +99,9 @@ public:
+       int threadID = 0;
+ #ifdef _OPENMP
+       threadID = omp_get_thread_num();
++      size_t geoHits = 0, nonGeoHits = 0, particleHits = 0;
++      size_t totalTraces = 0, totalBoundaryHits = 0, totalReflections = 0;
++      size_t totalBackfaceHits = 0, totalDiskHits = 0, raysTerminated = 0;
+ #endif
+       unsigned int seed = config_.runNumber + config_.rngSeed;
+       if (config_.useRandomSeed) {
+@@ -332,8 +351,24 @@ public:
+         totalReflections += numReflections;
+         totalBackfaceHits += backfaceHits;
+       } // end ray tracing for loop
++      threadCounters[threadID] = {
++          geoHits,           nonGeoHits,        particleHits,
++          totalTraces,       totalBoundaryHits, totalReflections,
++          totalBackfaceHits, totalDiskHits,     raysTerminated};
+     } // end parallel section
+ 
++    for (const auto &stats : threadCounters) {
++      geoHits += stats.geoHits;
++      nonGeoHits += stats.nonGeoHits;
++      particleHits += stats.particleHits;
++      totalTraces += stats.totalTraces;
++      totalBoundaryHits += stats.totalBoundaryHits;
++      totalReflections += stats.totalReflections;
++      totalBackfaceHits += stats.totalBackfaceHits;
++      totalDiskHits += stats.totalDiskHits;
++      raysTerminated += stats.raysTerminated;
++    }
++
+     timer.finish();
+ 
+     // Merge all thread-local output arrays in one parallel region.
