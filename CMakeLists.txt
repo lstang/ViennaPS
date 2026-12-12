@@ -259,15 +259,25 @@ if(mfem_FOUND)
   # If MFEM was built with CUDA, try to locate toolkit but do not fail configure
   # (our current multiphysics code is host-only; full CUDA kernels later)
   if(MFEM_USE_CUDA)
-    message(STATUS "[ViennaPS] MFEM built with CUDA support — locating CUDAToolkit (optional for now)")
-    if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/bin/nvcc.exe")
-      set(CMAKE_CUDA_COMPILER "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/bin/nvcc.exe" CACHE FILEPATH "")
-    endif()
-    find_package(CUDAToolkit QUIET)
-    if(CUDAToolkit_FOUND)
-      message(STATUS "           CUDAToolkit version ${CUDAToolkit_VERSION}")
+    # `find_package(CUDAToolkit)` probes the CUDA installation and costs several
+    # minutes on a machine with a toolkit installed, while nothing here links a
+    # CUDA target (the host-only code above needs none). Probe only when GPU
+    # support was actually requested, so a plain host build stays fast.
+    if(VIENNAPS_USE_GPU)
+      message(STATUS "[ViennaPS] MFEM built with CUDA support — locating CUDAToolkit")
+      if(NOT DEFINED CMAKE_CUDA_COMPILER AND EXISTS "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/bin/nvcc.exe")
+        set(CMAKE_CUDA_COMPILER "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.4/bin/nvcc.exe" CACHE FILEPATH "")
+      endif()
+      find_package(CUDAToolkit QUIET)
+      if(CUDAToolkit_FOUND)
+        message(STATUS "           CUDAToolkit version ${CUDAToolkit_VERSION}")
+      else()
+        message(WARNING "MFEM wants CUDA but CUDAToolkit not found — will link mfem but CUDA kernels disabled for now")
+      endif()
     else()
-      message(WARNING "MFEM wants CUDA but CUDAToolkit not found — will link mfem but CUDA kernels disabled for now")
+      message(
+        STATUS
+          "[ViennaPS] MFEM built with CUDA support; CUDAToolkit probe skipped (VIENNAPS_USE_GPU=OFF)")
     endif()
     # Do NOT call enable_language(CUDA) here to avoid hard failure if no full CUDA setup for host compile.
   endif()
