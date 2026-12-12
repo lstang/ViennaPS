@@ -18,6 +18,8 @@
 
 #include <lsExtrude.hpp>
 
+#include <stdexcept>
+
 #include <vcLogger.hpp>
 #include <vcSmartPointer.hpp>
 
@@ -104,8 +106,8 @@ public:
 
     // Create bottom substrate
     auto bottomLS = lsDomainType::New(levelSet->getGrid());
-    double originLow[3] = {0., 0., baseHeight};
-    double normalLow[3] = {0., 0., -1.};
+    NumericType originLow[3] = {0., 0., baseHeight};
+    NumericType normalLow[3] = {0., 0., -1.};
     auto bottomPlane =
         viennals::Plane<NumericType, D>::New(originLow, normalLow);
     viennals::MakeGeometry<NumericType, 3>(bottomLS, bottomPlane).apply();
@@ -501,11 +503,33 @@ private:
                   element.pointCloud[2][1], element.pointCloud[3][1]}) +
             yOffset};
 
+    const NumericType dx = maxCorner[0] - minCorner[0];
+    const NumericType dy = maxCorner[1] - minCorner[1];
+    // A feature narrower than one cell cannot be rasterized: it yields an
+    // empty level set (and used to crash the union). A feature of exactly
+    // gridDelta_ is representable, but only marginally.
+    if (dx <= 0. || dy <= 0. || dx < gridDelta_ || dy < gridDelta_) {
+      throw std::runtime_error(
+          "GDS Geometry: Box on layer " + std::to_string(element.layer) +
+          " has extent " + std::to_string(dx) + " x " + std::to_string(dy) +
+          " um, which is below the current grid delta of " +
+          std::to_string(gridDelta_) +
+          " um. Set a grid delta below the smallest drawn feature "
+          "(GDSGeometry::setGridDelta) or remove the feature.");
+    }
+
     // Generate a level set box using MakeGeometry
     lsDomainType2D tmpLS = lsDomainType2D::New(layer2D);
     viennals::MakeGeometry<NumericType, 2>(
         tmpLS, viennals::Box<NumericType, 2>::New(minCorner, maxCorner))
         .apply();
+
+    if (tmpLS->getDomain().getNumberOfPoints() == 0) {
+      VIENNACORE_LOG_WARNING("GDS Geometry: Box on layer " +
+                             std::to_string(element.layer) +
+                             " resulted in empty level set. Skipping.");
+      return;
+    }
 
     viennals::BooleanOperation<NumericType, 2>(
         layer2D, tmpLS, viennals::BooleanOperationEnum::UNION)
@@ -522,6 +546,43 @@ private:
   void addPolygon(lsDomainType2D layer2D,
                   const GDS::Element<NumericType> &element,
                   const NumericType xOffset, const NumericType yOffset) {
+
+    if (element.pointCloud.empty()) {
+      VIENNACORE_LOG_WARNING("GDS Geometry: Polygon on layer " +
+                             std::to_string(element.layer) +
+                             " has no points. "
+                             "Skipping.");
+      return;
+    }
+
+    // A polygon whose bounding box is thinner than one cell cannot be
+    // rasterized: FromSurfaceMesh plus the union used to crash on such input
+    // (observed as an access violation for a 0.05 um feature on a 0.1 um
+    // grid). Extents are offset-independent, so they come from raw points.
+    NumericType xMin = element.pointCloud.front()[0];
+    NumericType xMax = xMin;
+    NumericType yMin = element.pointCloud.front()[1];
+    NumericType yMax = yMin;
+    for (const auto &pt : element.pointCloud) {
+      xMin = std::min(xMin, pt[0]);
+      xMax = std::max(xMax, pt[0]);
+      yMin = std::min(yMin, pt[1]);
+      yMax = std::max(yMax, pt[1]);
+    }
+    const NumericType dx = xMax - xMin;
+    const NumericType dy = yMax - yMin;
+    // A feature of exactly gridDelta_ is representable, but only marginally.
+    if (dx <= 0. || dy <= 0. || dx < gridDelta_ || dy < gridDelta_) {
+      throw std::runtime_error(
+          "GDS Geometry: Polygon on layer " + std::to_string(element.layer) +
+          " has bounding box " + std::to_string(dx) + " x " +
+          std::to_string(dy) +
+          " (layout units, interpreted as um), which is "
+          "below the current grid delta of " +
+          std::to_string(gridDelta_) +
+          ". Set a grid delta below the smallest drawn feature "
+          "(GDSGeometry::setGridDelta) or remove the feature.");
+    }
 
     // Create a 2D level set from the polygon
     auto mesh = polygonToSurfaceMesh(element, xOffset, yOffset);
