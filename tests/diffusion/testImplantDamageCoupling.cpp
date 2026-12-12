@@ -24,17 +24,28 @@ using namespace viennaps;
 
 #ifdef VIENNAPS_HAS_MFEM
 
-// Test 1: seeding from a deterministic BCA run conserves dose. The coupler
-// projects each 1D depth profile onto the species GridFunction and rescales
-// the field integral to the profile's total dose.
+// Test 1: seeding from a deterministic BCA run conserves dose and places the
+// profile at physical depth. The coupler projects each 1D depth profile as a
+// function of the depth axis (y in 2D; surface at 0, substrate negative) and
+// rescales the field integral to the profile's total dose.
 void TestImplantDamageSeeding() {
   MeshAttributes attrs;
   attrs.setAttributeName(1, "Si");
-  auto mesh = std::make_unique<mfem::Mesh>(
-      mfem::Mesh::MakeCartesian2D(8, 8, mfem::Element::TRIANGLE));
+  // Physical box x in [-2,2], y in [-1,0]: surface at y = 0 with the
+  // substrate below. The box must be at least depthMax deep, so the implant
+  // energy is 10 keV (depthMax ~0.61 um); 50 keV would need ~2.81 um of
+  // depth. Shrink the implant, not the physics box.
+  auto mesh = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+      32, 32, mfem::Element::TRIANGLE, /*generate_edges=*/false,
+      /*sx=*/4.0, /*sy=*/1.0));
+  mesh->Transform([](const mfem::Vector &in, mfem::Vector &out) {
+    out.SetSize(2);
+    out(0) = in(0) - 2.0;
+    out(1) = in(1) - 1.0;
+  });
 
   MCBcaEngine<double> bca;
-  bca.params().energyKeV = 50;
+  bca.params().energyKeV = 10;
   bca.params().dose = 1e13;
   bca.params().nIons = 64;
   bca.params().nDepth = 64;
@@ -57,12 +68,27 @@ void TestImplantDamageSeeding() {
   const double seeded = engine.getIntegral("Dopant");
   const double iDose = engine.getIntegral("Interstitial");
   const double vDose = engine.getIntegral("Vacancy");
+  // Physical placement: the seeded dopant must sit in the substrate, so
+  // its depth centroid along y is negative and inside the implant range.
+  const auto &dopantField = engine.getSolution("Dopant");
+  const mfem::Mesh *seededMesh = dopantField.ParFESpace()->GetMesh();
+  double seededMass = 0.0, centroidY = 0.0;
+  for (int i = 0; i < dopantField.Size(); ++i) {
+    const double w = static_cast<double>(dopantField(i));
+    seededMass += w;
+    centroidY += w * seededMesh->GetVertex(i)[1];
+  }
+  centroidY /= seededMass;
   std::cout << "[implant-coupling] target=" << dopantDose
-            << " seeded=" << seeded << " I=" << iDose << " V=" << vDose << "\n";
+            << " seeded=" << seeded << " I=" << iDose << " V=" << vDose
+            << " depthMax=" << result.depthMax << " centroid(y)=" << centroidY
+            << "\n";
   VC_TEST_ASSERT(std::abs(seeded - dopantDose) / std::max(dopantDose, 1.0) <
                  1e-3);
   VC_TEST_ASSERT(iDose > 0.0);
   VC_TEST_ASSERT(vDose > 0.0);
+  VC_TEST_ASSERT(centroidY < 0.0);
+  VC_TEST_ASSERT(centroidY > -result.depthMax);
   VC_TEST_ASSERT(result.dopant.size() ==
                  static_cast<std::size_t>(bca.params().nDepth));
 

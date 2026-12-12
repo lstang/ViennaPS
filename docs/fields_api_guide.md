@@ -65,8 +65,10 @@ Step by step:
      `getIntegral(name) == targetDose` exactly (dose conservation).
    - `initializeSpeciesOnAttribute(name, value, attribute)` — set one
      material region only.
-   - Depth seeding (`seedFromBca`/`seedDepthProfile`) goes through the
-     `psDiffusion` process model, not the engine directly (§7).
+   - Depth seeding uses the physical depth axis, not the dof axis:
+     `Diffusion::seedFromBca`/`seedDepthProfile` through the `psDiffusion`
+     process model, or `ImplantDamageCoupler::seedFromBca` directly on an
+     engine (`fields/DepthProfileSeed.hpp` holds the shared projection, §7).
 5. **`solve(tStart, tEnd, dtMax)`.** With MFEM built with SUNDIALS
    (`MFEM_USE_SUNDIALS`) the engine integrates the packed multi-species
    state with `mfem::CVODESolver` (BDF, adaptive) via an internal
@@ -331,13 +333,26 @@ BCs or extra models.
 ### `fields/ImplantDamageCoupler.hpp` — `ImplantDamageCoupler<NumericType>`
 
 Stateless bridge from an MCBca implant result to engine initial conditions.
+Seeding is physical: the depth axis is coordinate `D-1` (y in 2D, z in 3D),
+the surface sits at 0 and the substrate extends into negative coordinates.
 `seedFromBca(engine, result)` seeds `"Dopant"`, `"Interstitial"`,
-`"Vacancy"`; `seedSpecies(engine, name, profile)` projects any 1D depth
-profile with dose conservation via `projectIntegralPreserving`. It also
-offers model factories: `makeTedPair(dopant, interstitial, D_pair, C_Ieq)`
-returns a configured `PairDiffusion`; `makeDefectTransport(species, D0,
-Ea_eV)` a configured `ConstantDiffusion`. Needs an engine with mesh and
-physics already set; produces seeded species fields ready for `solve`.
+`"Vacancy"`; `seedSpecies(engine, name, profile)` treats its profile as
+spanning the full mesh depth along `D-1`. Both derive the physical box from
+the engine mesh vertices and project through `projectDepthProfile`
+(`fields/DepthProfileSeed.hpp`) — the same implementation used by
+`psDiffusion` — then rescale each field so its integral equals
+`sum(profile)` exactly (dose conservation).
+
+The profile range must fit inside the mesh: seeding throws when `depthMax`
+(or, for `seedSpecies`, the full box depth) exceeds the mesh extent along
+the depth axis, naming the species, the required depth and the declared
+depth. The caller must build a deeper mesh, e.g. via
+`LevelSetToMeshConverter::convert(domain, bounds)` or
+`psDiffusion::setMeshBounds`. It also offers model factories:
+`makeTedPair(dopant, interstitial, D_pair, C_Ieq)` returns a configured
+`PairDiffusion`; `makeDefectTransport(species, D0, Ea_eV)` a configured
+`ConstantDiffusion`. Needs an engine with mesh and physics already set;
+produces seeded species fields ready for `solve`.
 
 ### `ProcessOrchestrator.hpp` (repo root, `viennaps/`)
 

@@ -57,7 +57,9 @@
 /// `(i + 0.5) * dz`; samples are linearly interpolated between bin centres
 /// and the profile is zero outside `[0, depthMax)`. The projected field is
 /// rescaled so `engine_->getIntegral(species)` equals `sum(profile)`
-/// exactly (dose conservation). Because a truncated seed would break that
+/// exactly (dose conservation). The projection is `projectDepthProfile`
+/// from `fields/DepthProfileSeed.hpp`, shared with
+/// `ImplantDamageCoupler`. Because a truncated seed would break that
 /// invariant, `applyModel` refuses to run when `setMeshBounds` was not
 /// called, or when the declared depth extent along the depth axis is
 /// smaller than a seed's `depthMax`. A species may carry exactly one
@@ -83,6 +85,7 @@
 #include <vector>
 
 #ifdef VIENNAPS_HAS_MFEM
+#include "../fields/DepthProfileSeed.hpp"
 #include "../fields/DiffusionEngine.hpp"
 #include "../fields/LevelSetToMesh.hpp"
 #include "../fields/models/ChargedReactDiffusion.hpp"
@@ -372,25 +375,8 @@ public:
           break;
         }
       if (seed != nullptr) {
-        const auto &prof = seed->profile;
-        const NumericType dz =
-            seed->depthMax / static_cast<NumericType>(prof.size());
-        const NumericType depthMax = seed->depthMax;
-        engine_->initializeSpecies(sp, [&prof, dz,
-                                        depthMax](const mfem::Vector &x) {
-          const NumericType depth = -static_cast<NumericType>(x(D - 1));
-          if (depth < NumericType(0) || depth >= depthMax)
-            return NumericType(0);
-          NumericType t = depth / dz - NumericType(0.5);
-          t = std::max(NumericType(0),
-                       std::min(static_cast<NumericType>(prof.size() - 1), t));
-          const std::size_t i0 = static_cast<std::size_t>(t);
-          const std::size_t i1 =
-              std::min(i0 + 1, static_cast<std::size_t>(prof.size() - 1));
-          const NumericType w =
-              t - static_cast<NumericType>(static_cast<std::size_t>(t));
-          return prof[i0] * (NumericType(1) - w) + prof[i1] * w;
-        });
+        projectDepthProfile(*engine_, sp, seed->profile, seed->depthMax,
+                            meshBounds_);
       } else if (auto it = initialConditions_.find(sp);
                  it != initialConditions_.end()) {
         auto &f = it->second;
@@ -403,23 +389,6 @@ public:
       } else {
         engine_->initializeSpecies(sp, NumericType(0));
       }
-    }
-
-    // Dose conservation: restore the integral of each projected depth
-    // profile to its analytic sum(profile).
-    for (const auto &seed : depthSeeds_) {
-      NumericType targetDose = NumericType(0);
-      for (const auto &v : seed.profile)
-        targetDose += v;
-      const NumericType integral = engine_->getIntegral(seed.species);
-      if (!(integral > NumericType(0)))
-        throw std::runtime_error(
-            "Diffusion::applyModel: projected depth seed for species '" +
-            seed.species + "' has a non-positive integral (" +
-            std::to_string(static_cast<double>(integral)) +
-            "); cannot restore the seeded dose of " +
-            std::to_string(static_cast<double>(targetDose)));
-      engine_->scaleSpecies(seed.species, targetDose / integral);
     }
 
     engine_->solve(NumericType(0), processTime_, dtMax_);
