@@ -79,6 +79,12 @@ void TestFlashAnneal() {
     engine.setMesh(std::move(mesh), attrs);
     FlashAnnealFlow<double> flow;
     flow.setPulse(/*Tpeak=*/2000.0, /*duration=*/1e-3);
+    // Recorded pulse is observable: getters and metadata agree.
+    VC_TEST_ASSERT(flow.pulsePeakTemperature() == 2000.0);
+    VC_TEST_ASSERT(flow.pulseDuration() == 1e-3);
+    const auto &md = flow.getProcessMetaData();
+    VC_TEST_ASSERT(md.at("PulsePeakTemperature")[0] == 2000.0);
+    VC_TEST_ASSERT(md.at("PulseDuration")[0] == 1e-3);
     flow.setLaserAbsorption(10.0);
     flow.setDopantDiffusivities(/*Ds=*/1e-12, /*Dl=*/1e-4);
     flow.setLatentHeat(/*rhoL=*/5e4);

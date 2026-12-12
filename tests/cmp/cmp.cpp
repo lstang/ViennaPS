@@ -6,6 +6,8 @@
 #include <psDomain.hpp>
 #include <vcTestAsserts.hpp>
 
+#include <iostream>
+
 namespace viennacore {
 
 using namespace viennaps;
@@ -113,6 +115,44 @@ template <class NumericType, int D> void RunTest() {
     VC_TEST_ASSERT(domain->getMaterialMap());
     VC_TEST_ASSERT(domain->getMaterialMap()->size() == 3);
     LSTEST_ASSERT_VALID_LS(domain->getLevelSets().back(), NumericType, D);
+  }
+
+  // --- Test 3: process metadata is refreshed by late mutator calls.
+  {
+    auto model = SmartPointer<CMP<NumericType, D>>::New();
+    model->setPressure(NumericType(7.));
+    model->setRelativeVelocity(NumericType(2.));
+    model->setPrestonCoefficient(NumericType(1e-3));
+    model->setReferenceHeight(NumericType(4.));
+
+    auto before = model->getProcessMetaData();
+    std::cout << "[cmp] metadata entries before addPolishingMaterial: "
+              << before.size() << std::endl;
+    VC_TEST_ASSERT(before.size() == 4);
+    VC_TEST_ASSERT(std::abs(before.at("Pressure")[0] - NumericType(7.)) < eps);
+    VC_TEST_ASSERT(
+        std::abs(before.at("RelativeVelocity")[0] - NumericType(2.)) < eps);
+    VC_TEST_ASSERT(
+        std::abs(before.at("PrestonCoefficient")[0] - NumericType(1e-3)) < eps);
+    VC_TEST_ASSERT(std::abs(before.at("ReferenceHeight")[0] - NumericType(4.)) <
+                   eps);
+
+    // Late configuration: metadata must grow and match, not stay stale.
+    model->addPolishingMaterial(Material::SiO2, NumericType(1.25));
+    model->addPolishingMaterial(Material::Si3N4, NumericType(0.8));
+
+    auto after = model->getProcessMetaData();
+    std::cout << "[cmp] metadata entries after addPolishingMaterial:  "
+              << after.size() << std::endl;
+    VC_TEST_ASSERT(after.size() == before.size() + 2);
+    VC_TEST_ASSERT(after.count("SiO2 Selectivity") == 1);
+    VC_TEST_ASSERT(after.count("Si3N4 Selectivity") == 1);
+    VC_TEST_ASSERT(
+        std::abs(after.at("SiO2 Selectivity")[0] - NumericType(1.25)) < eps);
+    VC_TEST_ASSERT(
+        std::abs(after.at("Si3N4 Selectivity")[0] - NumericType(0.8)) < eps);
+    // Non-selectivity entries survive the rebuild unchanged.
+    VC_TEST_ASSERT(std::abs(after.at("Pressure")[0] - NumericType(7.)) < eps);
   }
 }
 

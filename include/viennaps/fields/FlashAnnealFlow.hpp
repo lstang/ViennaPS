@@ -12,18 +12,30 @@
 #include "models/FlashLaserAnneal.hpp"
 
 #include <memory>
+#include <unordered_map>
 
 namespace viennaps {
 
 template <class NumericType> class FlashAnnealFlow {
 public:
-  FlashAnnealFlow() { buildPhysics(); }
+  FlashAnnealFlow() {
+    buildPhysics();
+    refreshMetaData();
+  }
 
   // ---- Configuration ------------------------------------------------------
+  /// Record the nominal pulse (peak temperature and duration). Pulse
+  /// *timing* is still supplied at use time — seedLaserPulse() takes the
+  /// surface temperature offset (T0, I0) and apply() takes the segment
+  /// duration and count — so setPulse() records the pulse for metadata /
+  /// reporting rather than driving the solve.
   void setPulse(NumericType Tpeak, NumericType duration) {
     Tpeak_ = Tpeak;
     duration_ = duration;
+    refreshMetaData();
   }
+  NumericType pulsePeakTemperature() const { return Tpeak_; }
+  NumericType pulseDuration() const { return duration_; }
   void setLaserAbsorption(NumericType alpha) { laserAlpha_ = alpha; }
   void setLatentHeat(NumericType rhoL) { heat_->setLatentHeat(rhoL); }
   void setDopantDiffusivities(NumericType Ds, NumericType Dl) {
@@ -94,9 +106,20 @@ public:
     }
   }
 
+  /// Nominal pulse parameters, for reporting / process metadata.
+  const std::unordered_map<std::string, std::vector<double>> &
+  getProcessMetaData() const {
+    return processMetaData_;
+  }
+
   DiffusionPhysics<NumericType> &physics() { return physics_; }
 
 private:
+  void refreshMetaData() {
+    processMetaData_["PulsePeakTemperature"] = {static_cast<double>(Tpeak_)};
+    processMetaData_["PulseDuration"] = {static_cast<double>(duration_)};
+  }
+
   void buildPhysics() {
     physics_.addSpecies("Temperature");
     physics_.addSpecies("MeltFraction");
@@ -133,6 +156,7 @@ private:
   NumericType Tpeak_ = NumericType(1500);
   NumericType duration_ = NumericType(1e-3);
   NumericType laserAlpha_ = NumericType(1e4);
+  std::unordered_map<std::string, std::vector<double>> processMetaData_;
 };
 
 } // namespace viennaps

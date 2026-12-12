@@ -90,14 +90,17 @@ public:
   void setPressure(NumericType p) {
     pressure_ = p;
     refreshRate();
+    refreshMetaData();
   }
   void setRelativeVelocity(NumericType v) {
     velocity_ = v;
     refreshRate();
+    refreshMetaData();
   }
   void setPrestonCoefficient(NumericType k) {
     prestonK_ = k;
     refreshRate();
+    refreshMetaData();
   }
 
   // --- Pattern-density parameters -----------------------------------------
@@ -109,12 +112,14 @@ public:
   void setReferenceHeight(NumericType hRef) {
     refHeight_ = hRef;
     refreshField();
+    refreshMetaData();
   }
 
   // --- Materials ----------------------------------------------------------
   void addPolishingMaterial(Material m, NumericType selectivity = 1.) {
     polishMaterials_.emplace_back(m, selectivity);
     refreshField();
+    refreshMetaData();
   }
   void setHardStopMaterials(std::vector<Material> stops) {
     hardStop_ = std::move(stops);
@@ -130,15 +135,7 @@ private:
     this->setProcessName("CMP");
     refreshRate();
     refreshField();
-
-    processMetaData["PrestonCoefficient"] = {prestonK_};
-    processMetaData["Pressure"] = {pressure_};
-    processMetaData["RelativeVelocity"] = {velocity_};
-    processMetaData["ReferenceHeight"] = {refHeight_};
-    for (const auto &m : polishMaterials_) {
-      processMetaData[MaterialMap::toString(m.first) + " Selectivity"] =
-          std::vector<double>{m.second};
-    }
+    refreshMetaData();
   }
 
   void refreshRate() { prestonRate_ = prestonK_ * pressure_ * velocity_; }
@@ -148,6 +145,23 @@ private:
         prestonRate_, alpha_, planarizationLength_, refHeight_,
         polishMaterials_, hardStop_);
     this->setVelocityField(velField);
+  }
+
+  /// Single authoritative rebuild of the process metadata: clears all
+  /// entries (including per-material selectivity keys of removed
+  /// materials) and repopulates from the current parameter state, so the
+  /// metadata `Process::apply()` copies into the domain always matches
+  /// the configured model, even after late mutator calls.
+  void refreshMetaData() {
+    processMetaData.clear();
+    processMetaData["PrestonCoefficient"] = {prestonK_};
+    processMetaData["Pressure"] = {pressure_};
+    processMetaData["RelativeVelocity"] = {velocity_};
+    processMetaData["ReferenceHeight"] = {refHeight_};
+    for (const auto &m : polishMaterials_) {
+      processMetaData[MaterialMap::toString(m.first) + " Selectivity"] =
+          std::vector<double>{m.second};
+    }
   }
 
   NumericType pressure_ = 5.;
