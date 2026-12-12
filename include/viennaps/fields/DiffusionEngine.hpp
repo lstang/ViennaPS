@@ -232,7 +232,9 @@ public:
   bool enableJacobianAssembly() const { return enableJacobian_; }
   int jacobianAssemblyCalls() const { return jacobianCalls_; }
 
-  /// Optional static box AMR after each implicit-Euler step (runtime AMR hook).
+  /// Optional static box AMR between time steps (runtime AMR hook). The
+  /// cadence (`everyNSteps`) and the refinement-level budget restart at
+  /// every solve() call, so repeated solves refine identically.
   void setRuntimeAmrBox(double x0, double x1, double y0, double y1,
                         int everyNSteps = 1) {
     amrBox_ = {x0, x1, y0, y1};
@@ -240,8 +242,10 @@ public:
     runtimeAmr_ = true;
   }
   void setRuntimeAmr(bool on) { runtimeAmr_ = on; }
+  /// Total refinements performed, cumulative across solve() calls.
   int runtimeAmrRefineCount() const { return amrRefineCount_; }
   bool usedImplicitEulerPath() const { return usedImplicitEuler_; }
+  /// Elements marked for refinement by the most recent refinement.
   int lastAmrMarkCount() const { return lastAmrMarkCount_; }
 
   /// Force implicit Euler even when CVODE is available (deterministic tests).
@@ -344,6 +348,18 @@ public:
     if (!(tEnd > tStart) || !(dtMax > NumericType(0)))
       throw std::runtime_error(
           "DiffusionEngine::solve: require tEnd > tStart and dtMax > 0");
+
+    // Runtime-AMR bookkeeping is per solve() call. `amrStepCounter_` drives
+    // the every-N-steps cadence, and `amrLevelsDone_` is the refinement
+    // budget for THIS solve. Neither is reset by the integrators, so both
+    // must restart here: otherwise the cadence phase drifts across
+    // successive solve() calls on one engine, and the level budget stays
+    // exhausted after the first solve, silently disabling AMR.
+    // `amrRefineCount_` (runtimeAmrRefineCount()) stays cumulative over the
+    // engine's lifetime, and `lastAmrMarkCount_` keeps reporting the most
+    // recent refinement actually performed.
+    amrStepCounter_ = 0;
+    amrLevelsDone_ = 0;
 
     // Refresh the per-species GridFunctions in case the physics' species
     // list changed since setPhysics(). This is cheap (only allocates
@@ -749,24 +765,32 @@ private:
       // 2) refine + prolong, 3) repack at the new resolution,
       // 4) rebuild systems + operator + a fresh CVODESolver, restart BDF
       //    from the current time.
-      if (runtimeAmr_ && (++amrStepCounter_ % amrEvery_ == 0)) {
-        for (int s = 0; s < nSpecies; ++s) {
-          auto &gf = *allSpecies_[names[s]];
-          mfem::Vector block(state.GetData() + s * ndof, ndof);
-          gf = block;
-        }
-        if (refineBetweenSteps()) {
-          ++amrRefineCount_;
-          ndof = fes_->GetVSize();
-          totalSize = ndof * nSpecies;
-          state.SetSize(totalSize);
+      //
+      // The checkpoint runs AFTER the step, so it must not fire once this
+      // step has landed on tFinal: no later step can use the refined mesh,
+      // and refining there is pure waste that also inflates
+      // runtimeAmrRefineCount(). Interior checkpoints are unaffected.
+      if (runtimeAmr_) {
+        ++amrStepCounter_;
+        if (t < tFinal && (amrStepCounter_ % amrEvery_ == 0)) {
           for (int s = 0; s < nSpecies; ++s) {
             auto &gf = *allSpecies_[names[s]];
             mfem::Vector block(state.GetData() + s * ndof, ndof);
-            block = gf;
+            gf = block;
           }
-          systems = assembleAllSpecies();
-          buildIntegrator();
+          if (refineBetweenSteps()) {
+            ++amrRefineCount_;
+            ndof = fes_->GetVSize();
+            totalSize = ndof * nSpecies;
+            state.SetSize(totalSize);
+            for (int s = 0; s < nSpecies; ++s) {
+              auto &gf = *allSpecies_[names[s]];
+              mfem::Vector block(state.GetData() + s * ndof, ndof);
+              block = gf;
+            }
+            systems = assembleAllSpecies();
+            buildIntegrator();
+          }
         }
       }
 
@@ -1131,11 +1155,17 @@ private:
     NumericType t = tStart;
     while (t < tEnd) {
       NumericType dtOuter = std::min(dtMax, tEnd - t);
+      // The min above returns exactly `tEnd - t` when dtMax would overshoot,
+      // i.e. this outer block contains the solve's final micro-step.
+      const bool blockReachesEnd = (dtOuter == tEnd - t);
       const NumericType dt = dtOuter / static_cast<NumericType>(subCycles_);
       // Sub-cycling: advance subCycles_ micro-steps of size dt.
       for (int sc = 0; sc < subCycles_; ++sc) {
         if (t >= tEnd)
           break;
+        // This micro-step lands exactly on tEnd: it is the last time
+        // evolution of this solve.
+        const bool finalStep = blockReachesEnd && (sc + 1 == subCycles_);
         const double dtd = static_cast<double>(dt);
 
         // Picard: rebuild M/K/R from current concentration fields.
@@ -1149,7 +1179,12 @@ private:
         }
 
         // Runtime AMR: refine, then rebuild matrices for the refined mesh.
-        if (runtimeAmr_ && mesh_ && (++amrStepCounter_ % amrEvery_ == 0)) {
+        // The refine precedes the step, so it only pays off while further
+        // steps remain: skip it on the final micro-step, which lands on
+        // tEnd (same end-of-solve rule as the CVODE checkpoint). Interior
+        // steps keep their exact previous cadence.
+        if (runtimeAmr_ && mesh_ && (++amrStepCounter_ % amrEvery_ == 0) &&
+            !finalStep) {
           if (refineBetweenSteps()) {
             ++amrRefineCount_;
             systems = assembleAllSpecies();

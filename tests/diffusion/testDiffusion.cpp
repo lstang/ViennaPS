@@ -3050,8 +3050,9 @@ void TestRuntimeAmrNonUniformIC() {
   for (int i = 0; i < gf.Size(); ++i)
     peakInitial = std::max(peakInitial, gf(i));
 
-  // Solve 1 step; AMR triggers once.
-  engine.solve(0.0, 1.0, 1.0);
+  // Two steps: the first AMR checkpoint is interior and refines (as this
+  // test requires); the terminal step lands on tEnd and is not refined.
+  engine.solve(0.0, 1.0, 0.5);
 
   const double doseFinal = engine.getIntegral("Boron");
   const int neFinal = engine.mesh()->GetNE();
@@ -3106,7 +3107,14 @@ void TestAmrCvode() {
     physics.setTemperature(1273.0);
     engine.setPhysics(physics);
     engine.initializeSpecies("Boron", 1e18);
-    engine.setRuntimeAmrBox(0.25, 0.75, 0.25, 0.75, /*everyNSteps=*/2);
+    // everyNSteps=1 puts a checkpoint after every output step. With the
+    // end-of-solve guard, the checkpoint after the LAST step is skipped, so
+    // a sparse cadence (e.g. every 2nd step) can end up with its only
+    // checkpoint on the final step — CVODE here jumps an output interval in
+    // one internal step, so solve(0, 0.2, 0.05) takes exactly two output
+    // steps. With every step checked, the checkpoint after the first step
+    // (t = 0.05 < 0.2) is always interior and refines.
+    engine.setRuntimeAmrBox(0.25, 0.75, 0.25, 0.75, /*everyNSteps=*/1);
     const double d0 = engine.getIntegral("Boron");
     engine.solve(0.0, 0.2, 0.05);
     const double d1 = engine.getIntegral("Boron");
@@ -3151,6 +3159,140 @@ void TestAmrCvode() {
     std::cout << "[amr-cvode] cvode=" << dCvode << " euler=" << dEuler
               << " rel=" << rel << "\n";
     VC_TEST_ASSERT(rel < 0.10);
+  }
+}
+
+/// Regression (finding 1): the runtime-AMR step cadence and refinement-level
+/// budget are per solve() call. Two identical solve() calls on one engine
+/// must refine by the same amount. Before the reset, amrStepCounter_ kept
+/// counting across solves (cadence phase drift) and amrLevelsDone_ stayed
+/// exhausted (the second solve could not refine at all).
+void TestRuntimeAmrPerSolveCounters() {
+  MeshAttributes attrs;
+  attrs.setAttributeName(1, "Si");
+
+  auto mesh = std::make_unique<mfem::Mesh>(
+      mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::TRIANGLE));
+
+  DiffusionEngine<double, 2> engine;
+  engine.setMesh(std::move(mesh), attrs);
+  engine.setForceImplicitEuler(true);
+  // Whole-domain box, refine every second step, five steps per solve: two
+  // interior AMR checkpoints per solve. That spends the full 2-level budget
+  // in the first solve, so before the reset the second solve had nothing
+  // left to refine, and its cadence counter resumed mid-sequence instead of
+  // starting again at step 1.
+  engine.setRuntimeAmrBox(0.0, 1.0, 0.0, 1.0, /*everyNSteps=*/2);
+
+  auto model = std::make_shared<ConstantDiffusion<double>>("Boron");
+  model->setDiffusivity(1e-8, 0.0);
+  DiffusionPhysics<double> physics;
+  physics.addSpecies("Boron");
+  physics.addModel(model);
+  physics.setTemperature(1273.15);
+  engine.setPhysics(physics);
+  engine.initializeSpecies("Boron", 1e18);
+
+  const int ne0 = engine.mesh()->GetNE();
+  const int count0 = engine.runtimeAmrRefineCount();
+  engine.solve(0.0, 5.0, /*dtMax=*/1.0);
+  const int ne1 = engine.mesh()->GetNE();
+  const int count1 = engine.runtimeAmrRefineCount();
+  engine.solve(5.0, 10.0, /*dtMax=*/1.0);
+  const int ne2 = engine.mesh()->GetNE();
+  const int count2 = engine.runtimeAmrRefineCount();
+
+  const int firstDelta = count1 - count0;
+  const int secondDelta = count2 - count1;
+  std::cout << "[amr-per-solve] first_delta=" << firstDelta
+            << " second_delta=" << secondDelta << " cumulative=" << count2
+            << " ne=" << ne0 << "->" << ne1 << "->" << ne2 << "\n";
+
+  // Five steps with everyNSteps=2 => refine at steps 2 and 4, i.e. exactly
+  // two refinements per solve (amrMaxLevels_=2 permits both).
+  VC_TEST_ASSERT(firstDelta == 2);
+  // The regression: the second solve must refine exactly as much as the
+  // first one, with its own cadence phase and level budget.
+  VC_TEST_ASSERT(secondDelta == firstDelta);
+  VC_TEST_ASSERT(ne1 > ne0);
+  VC_TEST_ASSERT(ne2 > ne1);
+}
+
+/// Regression (finding 2): the CVODE runtime-AMR checkpoint runs after each
+/// output step, so a step that lands exactly on tEnd must not refine. There
+/// is no later step to use the refined mesh: the refine is wasted work and
+/// only inflates runtimeAmrRefineCount().
+void TestRuntimeAmrNoFinalStepRefine() {
+  // The engine stores `attrs` by reference and `physics` by pointer, so both
+  // must outlive it: they are members of the returned rig, declared BEFORE
+  // the engine so reverse-order destruction tears the engine down first.
+  struct EngineRig {
+    MeshAttributes attrs;
+    DiffusionPhysics<double> physics;
+    std::unique_ptr<DiffusionEngine<double, 2>> engine;
+  };
+  auto buildEngine = []() {
+    auto rig = std::make_unique<EngineRig>();
+    rig->attrs.setAttributeName(1, "Si");
+    auto mesh = std::make_unique<mfem::Mesh>(
+        mfem::Mesh::MakeCartesian2D(4, 4, mfem::Element::TRIANGLE));
+    rig->engine = std::make_unique<DiffusionEngine<double, 2>>();
+    rig->engine->setMesh(std::move(mesh), rig->attrs);
+    rig->engine->setRuntimeAmrBox(0.0, 1.0, 0.0, 1.0, /*everyNSteps=*/1);
+    auto model = std::make_shared<ConstantDiffusion<double>>("Boron");
+    model->setDiffusivity(1e-8, 0.0);
+    rig->physics.addSpecies("Boron");
+    rig->physics.addModel(model);
+    rig->physics.setTemperature(1273.15);
+    rig->engine->setPhysics(rig->physics);
+    rig->engine->initializeSpecies("Boron", 1e18);
+    return rig;
+  };
+
+  // (a) dtMax exceeds the interval, so the only step lands exactly on tEnd.
+  // No interior checkpoint exists: the refine count must stay 0 and the
+  // mesh must stay coarse.
+  {
+    auto rig = buildEngine();
+    auto &engine = *rig->engine;
+    const int ne0 = engine.mesh()->GetNE();
+    engine.solve(0.0, 0.1, /*dtMax=*/0.2);
+    const int ne1 = engine.mesh()->GetNE();
+    std::cout << "[amr-final-step] single_step ne=" << ne0 << "->" << ne1
+              << " refine_count=" << engine.runtimeAmrRefineCount()
+              << " last_marks=" << engine.lastAmrMarkCount()
+              << " implicit_path=" << engine.usedImplicitEulerPath() << "\n";
+    if (engine.usedImplicitEulerPath()) {
+      // MFEM built without SUNDIALS: the Euler path is the only one and it
+      // refines BEFORE each step, so a terminal refine is not wasted and
+      // the end-of-interval guard does not apply to it.
+      std::cout << "[amr-final-step] no CVODE in this build; guard not "
+                   "exercised\n";
+    } else {
+      // The single step landed exactly on tEnd and there is no interior
+      // checkpoint, so the interior steps imply zero refinements.
+      VC_TEST_ASSERT(engine.runtimeAmrRefineCount() == 0);
+      VC_TEST_ASSERT(engine.lastAmrMarkCount() == 0);
+      VC_TEST_ASSERT(ne1 == ne0);
+    }
+  }
+
+  // (b) Same problem with an interior step: a checkpoint at t < tEnd still
+  // refines, proving the guard drops only the terminal refine.
+  {
+    auto rig = buildEngine();
+    auto &engine = *rig->engine;
+    const int ne0 = engine.mesh()->GetNE();
+    engine.solve(0.0, 0.1, /*dtMax=*/0.05);
+    const int ne1 = engine.mesh()->GetNE();
+    std::cout << "[amr-final-step] interior_step ne=" << ne0 << "->" << ne1
+              << " refine_count=" << engine.runtimeAmrRefineCount()
+              << " last_marks=" << engine.lastAmrMarkCount() << "\n";
+    // The checkpoint that fires at t < tEnd still refines: the guard only
+    // drops the terminal refine, it does not weaken interior AMR.
+    VC_TEST_ASSERT(engine.runtimeAmrRefineCount() >= 1);
+    VC_TEST_ASSERT(engine.lastAmrMarkCount() > 0);
+    VC_TEST_ASSERT(ne1 > ne0);
   }
 }
 
@@ -3203,6 +3345,8 @@ int main() {
     TestRuntimeAmrDosePreservation();
     TestRuntimeAmrNonUniformIC();
     TestAmrCvode();
+    TestRuntimeAmrPerSolveCounters();
+    TestRuntimeAmrNoFinalStepRefine();
     TestFemClosures();
     TestKmcIdwDoseConservation();
     std::cout << "All diffusion tests passed.\n";
