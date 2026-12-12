@@ -9,14 +9,16 @@ MFEM 4.9.1 prebuilt at `F:/dev/mfem/build`, deps pre-installed in
 | `find_package(mfem)` alone, prebuilt MFEM, no toolchain | **14 s** |
 | Same 2-file probe **with** the vcpkg toolchain | **> 583 s** (killed, still detecting compiler features) |
 | Full project, **no** vcpkg toolchain, `CMAKE_PREFIX_PATH` to the installed tree | **108 s** (cold), **65 s** (re-run) |
-| Full project **with** the vcpkg toolchain (`build/`) | **698 s** and **922 s** (two runs) |
+| Full project **with** the vcpkg toolchain (`build/`) | **698 s, 922 s, 1251 s** (three runs) |
 
 The MFEM package config does run `find_dependency(CUDAToolkit)` whenever MFEM
 was built with CUDA (`F:/dev/mfem/build/mfemConfig.cmake:116`), but that is
 *not* the cost: the MFEM-only probe above includes it and finishes in 14 s.
-The cost is the vcpkg toolchain, which re-runs the compiler checks and
-resolves every package for a project that already links pre-installed
-libraries.
+The cost is **measured on the vcpkg toolchain path**: the same probe with the
+toolchain does not finish in ten minutes, and the full project is 11-19x slower
+with it than without. The exact mechanism was not isolated beyond that (it
+re-runs compiler checks and resolves every package, and its PowerShell
+machinery is visible in the process list while it runs).
 
 ## Recommended command (pre-installed deps)
 
