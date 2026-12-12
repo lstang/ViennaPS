@@ -208,7 +208,7 @@ Remaining gaps: TDR/DF-ISE database output, defect/cluster-size histograms, inte
 3. **Complete LKMC epitaxy** (DONE — `KmcAtomisticEngine` coordination rates, SiGe `xGe`, z-buffer `KmcVisibility`, rate-based parity API `KmcEpitaxyModel::runRateBased`, `testKmcEpitaxy`).
 4. **Flash/laser anneal** (DONE — `FlashAnnealFlow` FEM heat-melt-dopant-trapping flow + `SolidificationTrapping` + `testFlashAnneal`).
 5. **Expand the material/parameter database.** Add calibrated Si, SiO₂, SiGe, poly-Si, common metals, and dopant data; continue the III-V (GaAs/InP) entries.
-6. **Layout-driven example.** Demonstrate GDS → mask → lithography → etch workflow end-to-end, using `ProcessOrchestrator` as the scaffold.
+6. **Layout-driven example.** Demonstrate GDS → mask → lithography → etch workflow end-to-end, using `ProcessOrchestrator` as the scaffold. (DONE — `examples/layoutDriven`: GDS → patterned hard mask on a level-set domain → mask-protected isotropic etch → volume mesh; lithography blur and `ProcessOrchestrator` orchestration remain open, see the example README)
 
 ### Long Term (18+ months)
 
