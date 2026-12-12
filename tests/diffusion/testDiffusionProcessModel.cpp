@@ -11,7 +11,10 @@
 //      d/dt ∫ u x^2 = 2*D*∫ u for the semi-discrete AND the fully
 //      discrete backward-Euler scheme),
 //   3. the process duration is honoured (appliedDuration == requested;
-//      doubling it doubles dm2).
+//      doubling it doubles dm2),
+//   4. the depth-seed fail-fast paths (no setMeshBounds, seed deeper than
+//      the declared box, seed combined with another initial condition) and
+//      their happy path (projected dose restored to sum(profile)).
 #include <fields/LevelSetToMesh.hpp>
 #include <models/psDiffusion.hpp>
 #include <psDomain.hpp>
@@ -24,6 +27,9 @@
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace viennacore {
 
@@ -108,6 +114,53 @@ runAnneal(SmartPointer<Domain<double, 2>> domain,
   std::cout << "[dpm] duration=" << t << " dose=" << dose << " m2=" << m2
             << " implicitEuler=" << model->usedImplicitEulerPath() << std::endl;
   return {dose, m2};
+}
+
+// Fresh 2D Si substrate (same geometry as the analytic scenarios).
+static SmartPointer<Domain<double, 2>> makePlaneDomain() {
+  auto domain = Domain<double, 2>::New();
+  MakePlane<double, 2>(domain, gridDelta, xExtent, yExtent,
+                       /*baseHeight=*/0.0,
+                       /*periodic=*/false, /*material=*/Material::Si)
+      .apply();
+  return domain;
+}
+
+// Fresh model with a single depth-seeded "Boron" species. `bounds` ==
+// nullptr leaves the mesh box undeclared (the missing-setMeshBounds case).
+static SmartPointer<Diffusion<double, 2>>
+makeSeedModel(const std::vector<double> &profile, double depthMax,
+              const std::array<double, 4> *bounds) {
+  auto model = SmartPointer<Diffusion<double, 2>>::New();
+  model->addConstantDiffusion("Boron", D0, Ea_eV);
+  model->setTemperature(temperature);
+  model->setTimeStep(dtMax);
+  model->addNeumannBC("Boron", "all", 0.0); // explicit zero flux
+  if (bounds != nullptr)
+    model->setMeshBounds(*bounds);
+  model->seedDepthProfile("Boron", profile, depthMax);
+  return model;
+}
+
+// Run the throwing lambda `f` (which must apply a model); require a
+// std::runtime_error whose message contains `needle` (and `needle2` when
+// given) and return the caught message.
+template <class F>
+static std::string expectRuntimeError(F &&f, const std::string &needle,
+                                      const std::string &needle2 = "") {
+  std::string message;
+  bool threw = false;
+  try {
+    f();
+  } catch (const std::runtime_error &e) {
+    threw = true;
+    message = e.what();
+  }
+  VC_TEST_ASSERT(threw);
+  VC_TEST_ASSERT(message.find(needle) != std::string::npos);
+  if (!needle2.empty())
+    VC_TEST_ASSERT(message.find(needle2) != std::string::npos);
+  return message;
 }
 
 void TestDiffusionProcessModel() {
@@ -313,6 +366,116 @@ void TestDiffusionProcessModel() {
             << " broadRelErr=" << boxBroadRelErr << std::endl;
   VC_TEST_ASSERT(boxConsRelErr < 1e-6);
   VC_TEST_ASSERT(boxBroadRelErr < 0.02);
+
+  // --- scenario 3: depth-seed fail-fast paths ---------------------------
+  // Every case builds a fresh domain and model: applyModel converts a mesh
+  // and initializes an engine before it throws, so a model reused after a
+  // throw would be in an unspecified state.
+  std::cout << "[dpm] scenario 3: depth-seed fail-fast paths" << std::endl;
+  const std::vector<double> seedProfile = {1.0, 2.0, 3.0, 4.0, 5.0, 6.0};
+  double seedSum = 0.0;
+  for (const double v : seedProfile)
+    seedSum += v;
+  const double seedDepth = 0.3;
+  const std::array<double, 4> seedBox = {-1.0, 1.0, -seedDepth, 0.0};
+
+  // (1) a depth seed without setMeshBounds must fail fast.
+  const auto msgNoBounds = expectRuntimeError(
+      [&] {
+        auto model = makeSeedModel(seedProfile, seedDepth, nullptr);
+        Process<double, 2> process(makePlaneDomain(), model, duration);
+        process.apply();
+      },
+      "depth seeds require", "setMeshBounds");
+  std::cout << "[dpm] fail-fast 1 (no setMeshBounds): " << msgNoBounds
+            << std::endl;
+
+  // (2) a seed deeper than the declared box must fail fast, naming the
+  // offending species.
+  const auto msgTooDeep = expectRuntimeError(
+      [&] {
+        auto model = makeSeedModel(seedProfile, 0.5, &seedBox);
+        Process<double, 2> process(makePlaneDomain(), model, duration);
+        process.apply();
+      },
+      "Boron", "requires depth");
+  std::cout << "[dpm] fail-fast 2 (depthMax > declared depth): " << msgTooDeep
+            << std::endl;
+
+  // (3) a species may carry exactly one source of initial data: a depth
+  // seed combined with a Gaussian initial condition must fail fast.
+  const auto msgConflict = expectRuntimeError(
+      [&] {
+        auto model = makeSeedModel(seedProfile, seedDepth, &seedBox);
+        model->setGaussianInitialCondition("Boron", amplitude, {0.0, -0.1},
+                                           sigma);
+        Process<double, 2> process(makePlaneDomain(), model, duration);
+        process.apply();
+      },
+      "Boron", "both a depth seed");
+  std::cout << "[dpm] fail-fast 3 (seed + Gaussian IC): " << msgConflict
+            << std::endl;
+
+  // (4) happy path: with a covering box the seed projects and the dose is
+  // restored to sum(profile). Two integrator legs pin where any dose drift
+  // comes from: projection+rescale makes the INITIAL integral exact, the
+  // forced implicit-Euler solve (mass-conservative by construction) must
+  // keep it to round-off, and the CVODE adaptive-BDF path conserves only to
+  // its integration tolerance (reltol 1e-6 / abstol 1e5).
+  {
+    auto model = makeSeedModel(seedProfile, seedDepth, &seedBox);
+    Process<double, 2> process(makePlaneDomain(), model, duration);
+    process.apply();
+    VC_TEST_ASSERT(std::abs(model->appliedDuration() - duration) < 1e-12);
+    const bool cvodePath = !model->usedImplicitEulerPath();
+    const double dose = model->getDose("Boron");
+    const double absErr = std::abs(dose - seedSum);
+    std::cout << "[dpm] fail-fast 4 (model apply): usedImplicitEulerPath="
+              << model->usedImplicitEulerPath() << " dose=" << dose
+              << " sum(profile)=" << seedSum << " absErr=" << absErr
+              << " relErr=" << absErr / seedSum << std::endl;
+    // CVODE BDF drifts at ~5e-7 relative here (its reltol is 1e-6); the
+    // implicit-Euler fallback path conserves to round-off.
+    VC_TEST_ASSERT(absErr / seedSum < (cvodePath ? 1e-6 : 1e-9));
+  }
+
+  // Integrator pin without the Process wrapper, same profile and box: the
+  // projected+rescaled dose must equal sum(profile) to round-off, and the
+  // forced implicit-Euler solve must conserve it. If Euler drifts at the
+  // 1e-7 level, that is a conservation defect in the seeding or the solve,
+  // not an integrator tolerance.
+  {
+    MeshAttributes seedAttrs;
+    seedAttrs.setAttributeName(1, "Si");
+    LevelSetToMeshConverter<double, 2> conv;
+    auto seedRes = conv.convert(*makePlaneDomain(), seedBox);
+    DiffusionPhysics<double> seedPhysics;
+    seedPhysics.addSpecies("Boron");
+    seedPhysics.setTemperature(temperature);
+    auto seedKernel = std::make_shared<ConstantDiffusion<double>>("Boron");
+    seedKernel->setDiffusivity(D0, Ea_eV);
+    seedPhysics.addModel(std::move(seedKernel));
+    seedPhysics.addNeumannBC("Boron", "all", 0.0); // explicit zero flux
+    DiffusionEngine<double, 2> seedEngine;
+    seedEngine.setPhysics(seedPhysics);
+    seedEngine.setMesh(std::move(seedRes.mesh), seedAttrs);
+    projectDepthProfile(seedEngine, "Boron", seedProfile, seedDepth, seedBox);
+    const double projDose = seedEngine.getIntegral("Boron");
+    const double projErr = std::abs(projDose - seedSum);
+    std::cout << "[dpm] fail-fast 4 (projection): dose=" << projDose
+              << " sum(profile)=" << seedSum << " absErr=" << projErr
+              << " relErr=" << projErr / seedSum << std::endl;
+    VC_TEST_ASSERT(projErr / seedSum < 1e-9);
+
+    seedEngine.setForceImplicitEuler(true);
+    seedEngine.solve(0.0, duration, dtMax);
+    const double eulerDose = seedEngine.getIntegral("Boron");
+    const double eulerErr = std::abs(eulerDose - seedSum);
+    std::cout << "[dpm] fail-fast 4 (implicit Euler): dose=" << eulerDose
+              << " sum(profile)=" << seedSum << " absErr=" << eulerErr
+              << " relErr=" << eulerErr / seedSum << std::endl;
+    VC_TEST_ASSERT(eulerErr / seedSum < 1e-9);
+  }
 }
 
 } // namespace viennacore
