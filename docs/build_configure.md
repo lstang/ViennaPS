@@ -68,3 +68,27 @@ directory then needs one full rebuild, which is the usual cost.
 - If a future dependency starts relying on a variable only the vcpkg toolchain
   defines, the fast command will fail at configure time with a normal
   `find_package` error, not silently.
+
+## Runtime DLLs (fast configure)
+
+The vcpkg toolchain also stages runtime DLLs next to the executables
+(applocal). Without the toolchain that step is absent, so a test that links
+MFEM/Sundials/VTK aborts at load with `0xc0000135`
+(STATUS_DLL_NOT_FOUND). Measured on the five MFEM tests (`testDiffusion`,
+`testImplantDamageCoupling`, `testFlashAnneal`,
+`testDiffusionProcessModel`, `domain`).
+
+Remedy: put the runtime directories on the search path when running, or copy
+the DLLs once next to the test executables:
+
+```powershell
+$env:PATH = "F:/dev/vcpkg/installed/x64-windows/bin;F:/dev/mfem/build;F:/dev/sundials_build/install/bin;$env:PATH"
+ctest -E "Benchmark|Performance" --test-dir build -C Release
+```
+
+MFEM was built with MPI (`MFEM_USE_MPI`), so **`msmpi.dll` is also
+required**, and it is not part of the vcpkg-installed tree on this machine.
+The toolchain-configured tree already has a copy at `build/tests/msmpi.dll`:
+copy it next to the fast tree's executables (`build/tests/`). Verified
+2026-12-12: PATH alone still failed for those five tests; after copying
+`msmpi.dll`, the whole suite was 45/45 in 43.6 s.

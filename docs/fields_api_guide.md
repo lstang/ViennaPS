@@ -256,6 +256,17 @@ int deposits = epi.runRateBased(lat, 5000);   // full BKL rate-based path
 `KmcParameters` scaled by the model's growth rate, enables epitaxy and
 diamond neighbors, runs `maxSteps`, and returns the deposit count.
 
+`KmcValidation.hpp` (P1 of the calibration toolchain) holds analytic
+checks that need no experimental data: `analyticDiffusivity()` (cubic
+`D = rHop·a0²`, diamond `D = 2·rHop·a0²`, derived from the engine's
+one-event-per-vacant-neighbour hop model), `arrheniusRatioCheck()` (the
+`exp(-Ea/kB·(1/T1-1/T2))` identity, `relErr = 0` for pure Arrhenius rates),
+and `msdExperiment()` (single-particle squared displacement; the caller
+forms the seed ensemble, and the result reports whether the walker touched a
+wall). A wall-free measurement needs `sqrt(6Dt) <= min(nx,ny,nz)/4 · a0`;
+`testKmcEpitaxy` prints that margin for every run and asserts only on
+margin-compliant boxes.
+
 ---
 
 ## 7. Process-level entry points
