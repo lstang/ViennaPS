@@ -31,13 +31,14 @@
 /// the two meshes would be silently wrong.
 ///
 /// Mesh extent: the solve runs on the mesh produced by
-/// `LevelSetToMeshConverter`, i.e. on the span of the level-set data. Along a
-/// ViennaLS growth axis that span is one cell each side of the surface
-/// (`DomainSetup` fixes it to +-gridDelta and gives the axis
-/// `INFINITE_BOUNDARY`), so a 2D/3D converted mesh is a slab: fully resolved
-/// laterally, one cell deep. Depth-resolved annealing therefore needs a
-/// level-set domain whose stored data spans the depth; the converter cannot
-/// invent a substrate thickness.
+/// `LevelSetToMeshConverter`. By default the mesh spans the level-set data
+/// (along a ViennaLS growth axis that is one cell each side of the surface,
+/// so the default mesh is a slab). Call `setMeshBounds` to declare an
+/// explicit physical box — for example substrate depth below the surface —
+/// which the converter then meshes directly; cells outside the stored
+/// level-set band are attributed by clamping the lookup to the nearest
+/// stored cell, so depth-resolved annealing works without modifying the
+/// level-set grid.
 ///
 /// Without MFEM (`VIENNAPS_HAS_MFEM` undefined) the configuration API still
 /// compiles (setters are recorded / forwarded to `physics_`), but
@@ -84,6 +85,35 @@ public:
       throw std::runtime_error("Diffusion: duplicate species '" + name + "'");
     species_.push_back(name);
     physics_.addSpecies(name);
+  }
+
+  /// Declare the physical box the converted mesh should span:
+  /// {xMin, xMax, yMin, yMax(, zMin, zMax)}. By default (never called) the
+  /// mesh spans the level-set data. Cells outside the stored level-set band
+  /// are attributed by clamping the query to the nearest stored cell.
+  void setMeshBounds(const std::array<NumericType, 2 * D> &bounds) {
+    meshBounds_ = bounds;
+    meshBoundsSet_ = true;
+  }
+
+  /// Generic entry point: register any diffusion kernel from
+  /// `fields/models/` through the process step. Registers the model with
+  /// the physics and adds each of its species (that is not already
+  /// registered) to the species list. No-op without MFEM.
+  void addModel(std::shared_ptr<DiffusionModel<NumericType>> model) {
+#ifdef VIENNAPS_HAS_MFEM
+    if (!model)
+      throw std::runtime_error("Diffusion::addModel: null model");
+    physics_.addModel(model);
+    for (const auto &name : model->speciesNames()) {
+      if (std::find(species_.begin(), species_.end(), name) == species_.end()) {
+        species_.push_back(name);
+        physics_.addSpecies(name);
+      }
+    }
+#else
+    (void)model;
+#endif
   }
 
   /// Set the anneal temperature in kelvin (not Celsius).
@@ -230,7 +260,8 @@ public:
           "(pass a duration to Process or call setProcessTime)");
 
     LevelSetToMeshConverter<NumericType, D> converter;
-    auto result = converter.convert(*domain);
+    auto result = meshBoundsSet_ ? converter.convert(*domain, meshBounds_)
+                                 : converter.convert(*domain);
     // `meshAttributes_` must be declared BEFORE `engine_` (it is): the
     // engine stores a reference to it, so it must outlive the engine.
     meshAttributes_ = std::move(result.attributes);
@@ -317,6 +348,8 @@ private:
   NumericType processTime_ = NumericType(0);
   bool processTimeSet_ = false;
   NumericType appliedDuration_ = NumericType(0);
+  std::array<NumericType, 2 * D> meshBounds_{};
+  bool meshBoundsSet_ = false;
 
 #ifdef VIENNAPS_HAS_MFEM
   // Declaration order matters: the engine keeps a pointer to

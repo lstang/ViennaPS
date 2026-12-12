@@ -208,6 +208,111 @@ void TestDiffusionProcessModel() {
   std::cout << "[dpm] duration scaling: dm2(2t)/dm2(t)=" << ratio
             << " (expected 2)" << std::endl;
   VC_TEST_ASSERT(std::abs(ratio - 2.0) < 0.05);
+
+  // --- scenario 2: explicit mesh bounds (depth-resolved substrate) --------
+  // Declare a physical box {x=[-2,2], y=[-1,0]} — substrate depth below the
+  // surface plane — through setMeshBounds / the converter's bounds overload.
+  // The whole box lies in the Si half-space, so every element must get
+  // attribute 1 (this also proves the attribute lookup uses absolute grid
+  // coordinates: a mesh-relative index mapping would clamp every query to
+  // the level-set band around y=0 and mis-tag elements near y=-1).
+  std::cout << "[dpm] scenario 2: explicit mesh bounds" << std::endl;
+  const std::array<double, 4> box = {-2.0, 2.0, -1.0, 0.0};
+
+  // Mesh box / element count / attribute check on the converter directly.
+  {
+    LevelSetToMeshConverter<double, 2> conv;
+    auto boxRes = conv.convert(*domain, box);
+    double bx[4] = {1e30, -1e30, 1e30, -1e30};
+    for (int i = 0; i < boxRes.mesh->GetNV(); ++i) {
+      const mfem::real_t *v = boxRes.mesh->GetVertex(i);
+      bx[0] = std::min(bx[0], static_cast<double>(v[0]));
+      bx[1] = std::max(bx[1], static_cast<double>(v[0]));
+      bx[2] = std::min(bx[2], static_cast<double>(v[1]));
+      bx[3] = std::max(bx[3], static_cast<double>(v[1]));
+    }
+    std::cout << "[dpm] declared box mesh: x=[" << bx[0] << ", " << bx[1]
+              << "] y=[" << bx[2] << ", " << bx[3]
+              << "] NE=" << boxRes.mesh->GetNE() << " (expected 3200)"
+              << std::endl;
+    VC_TEST_ASSERT(std::abs(bx[0] - (-2.0)) < 1e-12);
+    VC_TEST_ASSERT(std::abs(bx[1] - 2.0) < 1e-12);
+    VC_TEST_ASSERT(std::abs(bx[2] - (-1.0)) < 1e-12);
+    VC_TEST_ASSERT(std::abs(bx[3] - 0.0) < 1e-12);
+    VC_TEST_ASSERT(boxRes.mesh->GetNE() == 3200);
+    int nonSi = 0;
+    for (int e = 0; e < boxRes.mesh->GetNE(); ++e)
+      if (boxRes.mesh->GetAttribute(e) != 1)
+        ++nonSi;
+    std::cout << "[dpm] declared box mesh: elements with attribute != 1: "
+              << nonSi << std::endl;
+    VC_TEST_ASSERT(nonSi == 0);
+  }
+
+  // Full process path through the generic addModel entry point.
+  auto subDomain = Domain<double, 2>::New();
+  MakePlane<double, 2>(subDomain, gridDelta, xExtent, yExtent,
+                       /*baseHeight=*/0.0,
+                       /*periodic=*/false, /*material=*/Material::Si)
+      .apply();
+  auto kernel = std::make_shared<ConstantDiffusion<double>>("Boron");
+  kernel->setDiffusivity(D0, Ea_eV);
+  auto modelBox = SmartPointer<Diffusion<double, 2>>::New();
+  modelBox->setMeshBounds(box);
+  modelBox->addModel(kernel);
+  VC_TEST_ASSERT(std::find(modelBox->species().begin(),
+                           modelBox->species().end(),
+                           "Boron") != modelBox->species().end());
+  modelBox->setTemperature(temperature);
+  modelBox->setTimeStep(dtMax);
+  const std::array<double, 2> boxCenter = {0.0, -0.5};
+  modelBox->setGaussianInitialCondition("Boron", amplitude, boxCenter, sigma);
+  modelBox->addNeumannBC("Boron", "all", 0.0); // explicit zero flux
+  Process<double, 2> boxProcess(subDomain, modelBox, duration);
+  boxProcess.apply();
+  VC_TEST_ASSERT(std::abs(modelBox->appliedDuration() - duration) < 1e-12);
+
+  // Projected initial dose on the same declared box mesh (reference for
+  // conservation and for the broadening normalization).
+  double doseBoxInit = 0.0;
+  double m2BoxInit = 0.0;
+  {
+    MeshAttributes boxAttrs;
+    boxAttrs.setAttributeName(1, "Si");
+    LevelSetToMeshConverter<double, 2> conv;
+    auto boxRes = conv.convert(*subDomain, box);
+    DiffusionPhysics<double> boxPhysics;
+    boxPhysics.addSpecies("Boron");
+    DiffusionEngine<double, 2> boxEngine;
+    boxEngine.setPhysics(boxPhysics);
+    boxEngine.setMesh(std::move(boxRes.mesh), boxAttrs);
+    const auto gaussBox = [&](double x, double y) {
+      const double dx = x - boxCenter[0];
+      const double dy = y - boxCenter[1];
+      return amplitude * std::exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma));
+    };
+    boxEngine.initializeSpecies(
+        "Boron", [&](const mfem::Vector &x) { return gaussBox(x(0), x(1)); });
+    doseBoxInit = boxEngine.getIntegral("Boron");
+    m2BoxInit = momentX2(boxEngine.fes(), boxEngine.getSolution("Boron"));
+  }
+
+  const double doseBox = modelBox->getDose("Boron");
+  const double m2Box =
+      momentX2(modelBox->engine()->fes(), modelBox->getSolution("Boron"));
+  const double boxConsRelErr =
+      std::abs(doseBox - doseBoxInit) / std::abs(doseBoxInit);
+  const double dm2Box = m2Box - m2BoxInit;
+  const double dm2BoxAnalytic = 2.0 * D * duration * doseBox;
+  const double boxBroadRelErr =
+      std::abs(dm2Box - dm2BoxAnalytic) / dm2BoxAnalytic;
+  std::cout << "[dpm] box: doseInit=" << doseBoxInit << " dose=" << doseBox
+            << " consRelErr=" << boxConsRelErr << " m2Init=" << m2BoxInit
+            << " m2=" << m2Box << " dm2=" << dm2Box
+            << " dm2_analytic=2Dt*dose=" << dm2BoxAnalytic
+            << " broadRelErr=" << boxBroadRelErr << std::endl;
+  VC_TEST_ASSERT(boxConsRelErr < 1e-6);
+  VC_TEST_ASSERT(boxBroadRelErr < 0.02);
 }
 
 } // namespace viennacore

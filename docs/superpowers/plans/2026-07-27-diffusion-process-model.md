@@ -836,3 +836,17 @@ Closing it needs either level-set data that spans the depth (for example an
 implant written into the level-set grid) or a converter that accepts explicit
 per-axis extents together with `MakeGeometry` support for a finite growth
 axis. Tracked in `docs/GAP_ANALYSIS.md` §4.3.
+
+**Resolution (2026-12-11):** Closed without touching `DomainSetup`/`MakeGeometry`.
+`LevelSetToMeshConverter::convert` gained an explicit-bounds overload taking a
+physical box `{xMin, xMax, yMin, yMax(, zMin, zMax)}`, and the process step
+exposes `psDiffusion::setMeshBounds` to declare it (default stays: mesh the
+level-set band). Element attribution now indexes the level-set grid in
+absolute coordinates (`idx = round(coord / gridDelta)`) instead of
+mesh-relative ones, and centroids outside the stored band are attributed by
+clamping to the nearest stored cell. Verified by `testDiffusionProcessModel`
+scenario 2 (`x=[-2,2] y=[-1,0]`, `NE=3200`, all attributes 1, dose
+conservation and `dm2 = 2·D·t` within tolerance) and used by
+`examples/diffusionAnneal`. What remains: the level-set band itself is still
+only one cell deep along the growth axis, so dopant seeds must be written as
+initial conditions on the declared mesh — not as level-set data.

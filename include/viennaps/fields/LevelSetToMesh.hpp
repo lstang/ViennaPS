@@ -20,6 +20,7 @@
 #include "MeshAttributes.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -50,8 +51,32 @@ template <class NumericType, int D> class LevelSetToMeshConverter;
 /// the domain's material map.
 template <class NumericType> class LevelSetToMeshConverter<NumericType, 2> {
 public:
+  /// Default conversion: mesh bounds are derived from the level-set grid.
+  LevelSetToMeshResult convert(const Domain<NumericType, 2> &domain) const {
+    return convertImpl(domain, nullptr);
+  }
+
+  /// Explicit-bounds conversion: `bounds` is {xMin, xMax, yMin, yMax} in
+  /// physical coordinates. Allows meshing a box larger than the stored
+  /// level-set band (e.g. substrate depth below the surface); centroids
+  /// outside the level-set data are attributed by clamping to the nearest
+  /// stored cell. Throws when max <= min on any axis.
   LevelSetToMeshResult
-  convert(const Domain<NumericType, 2> &domain) const {
+  convert(const Domain<NumericType, 2> &domain,
+          const std::array<NumericType, 2 * 2> &bounds) const {
+    for (int d = 0; d < 4; d += 2) {
+      if (!(bounds[d + 1] > bounds[d])) {
+        throw std::runtime_error(
+            "LevelSetToMeshConverter: invalid bounds: max must exceed "
+            "min on every axis");
+      }
+    }
+    return convertImpl(domain, bounds.data());
+  }
+
+private:
+  LevelSetToMeshResult convertImpl(const Domain<NumericType, 2> &domain,
+                                   const NumericType *boundsOrNull) const {
     const auto &levelSets = domain.getLevelSets();
     if (levelSets.empty()) {
       throw std::runtime_error(
@@ -62,20 +87,26 @@ public:
     // psDomain guarantees all level sets share the same grid, so [0] is
     // sufficient and matches the level-set iteration order of getMaterialMap().
     const auto &grid = levelSets[0]->getGrid();
-    const NumericType gridDelta =
-        static_cast<NumericType>(grid.getGridDelta());
+    const NumericType gridDelta = static_cast<NumericType>(grid.getGridDelta());
 
     // Physical bounds via index * gridDelta (hrleGrid::index2Coordinate).
     // Use getMinBounds/getMaxBounds (not getMinIndex/getMaxIndex) so axes with
     // INFINITE_BOUNDARY (e.g. the primary growth direction in 2D) are clamped
     // to the level-set's actual finite extent instead of INF_EXTENSION.
-    const auto &minIdx = grid.getMinBounds();
-    const auto &maxIdx = grid.getMaxBounds();
-
-    const NumericType xMin = static_cast<NumericType>(minIdx[0]) * gridDelta;
-    const NumericType xMax = static_cast<NumericType>(maxIdx[0]) * gridDelta;
-    const NumericType yMin = static_cast<NumericType>(minIdx[1]) * gridDelta;
-    const NumericType yMax = static_cast<NumericType>(maxIdx[1]) * gridDelta;
+    NumericType xMin, xMax, yMin, yMax;
+    if (boundsOrNull) {
+      xMin = boundsOrNull[0];
+      xMax = boundsOrNull[1];
+      yMin = boundsOrNull[2];
+      yMax = boundsOrNull[3];
+    } else {
+      const auto &minIdx = grid.getMinBounds();
+      const auto &maxIdx = grid.getMaxBounds();
+      xMin = static_cast<NumericType>(minIdx[0]) * gridDelta;
+      xMax = static_cast<NumericType>(maxIdx[0]) * gridDelta;
+      yMin = static_cast<NumericType>(minIdx[1]) * gridDelta;
+      yMax = static_cast<NumericType>(maxIdx[1]) * gridDelta;
+    }
 
     const NumericType xExtent = xMax - xMin;
     const NumericType yExtent = yMax - yMin;
@@ -124,7 +155,7 @@ public:
     mfem::Vector center(2);
     for (int e = 0; e < mesh->GetNE(); ++e) {
       mesh->GetElementCenter(e, center);
-      const int attr = attributeAtPoint(levelSets, grid, gridDelta, xMin, yMin,
+      const int attr = attributeAtPoint(levelSets, grid, gridDelta,
                                         static_cast<NumericType>(center(0)),
                                         static_cast<NumericType>(center(1)));
       mesh->SetAttribute(e, attr);
@@ -144,15 +175,15 @@ private:
   /// positive attribute.
   static int attributeAtPoint(const std::vector<LsPtr> &levelSets,
                               const viennahrle::Grid<2> &grid,
-                              NumericType gridDelta, NumericType xMin,
-                              NumericType yMin, NumericType x,
+                              NumericType gridDelta, NumericType x,
                               NumericType y) {
-    // Snap the centroid to the nearest grid index relative to (xMin, yMin).
+    // Snap the centroid to the nearest grid index in the grid's ABSOLUTE
+    // index space: ConstSparseIterator expects index coordinates, where
+    // physical coordinate = index * gridDelta (see hrleGrid comment above).
+    // Do NOT subtract the mesh minimum — that shifts the query.
     viennahrle::Index<2> idx;
-    idx[0] = static_cast<viennahrle::IndexType>(
-        std::round((x - xMin) / gridDelta));
-    idx[1] = static_cast<viennahrle::IndexType>(
-        std::round((y - yMin) / gridDelta));
+    idx[0] = static_cast<viennahrle::IndexType>(std::round(x / gridDelta));
+    idx[1] = static_cast<viennahrle::IndexType>(std::round(y / gridDelta));
 
     // Clamp into grid bounds (centroids of edge elements may sit on boundary).
     // Use bounds, not raw index range, so infinite axes stay queryable.
@@ -177,23 +208,55 @@ private:
 /// Boundary-conforming marching-cubes remesh remains a stretch goal.
 template <class NumericType> class LevelSetToMeshConverter<NumericType, 3> {
 public:
+  /// Default conversion: mesh bounds are derived from the level-set grid.
   LevelSetToMeshResult convert(const Domain<NumericType, 3> &domain) const {
+    return convertImpl(domain, nullptr);
+  }
+
+  /// Explicit-bounds conversion: `bounds` is {xMin, xMax, yMin, yMax,
+  /// zMin, zMax} in physical coordinates. Throws when max <= min on any
+  /// axis.
+  LevelSetToMeshResult
+  convert(const Domain<NumericType, 3> &domain,
+          const std::array<NumericType, 2 * 3> &bounds) const {
+    for (int d = 0; d < 6; d += 2) {
+      if (!(bounds[d + 1] > bounds[d])) {
+        throw std::runtime_error(
+            "LevelSetToMeshConverter<3>: invalid bounds: max must exceed "
+            "min on every axis");
+      }
+    }
+    return convertImpl(domain, bounds.data());
+  }
+
+private:
+  LevelSetToMeshResult convertImpl(const Domain<NumericType, 3> &domain,
+                                   const NumericType *boundsOrNull) const {
     const auto &levelSets = domain.getLevelSets();
     if (levelSets.empty()) {
       throw std::runtime_error(
           "LevelSetToMeshConverter<3>: domain has no level sets");
     }
     const auto &grid = levelSets[0]->getGrid();
-    const NumericType gridDelta =
-        static_cast<NumericType>(grid.getGridDelta());
-    const auto &minIdx = grid.getMinBounds();
-    const auto &maxIdx = grid.getMaxBounds();
-    const NumericType xMin = static_cast<NumericType>(minIdx[0]) * gridDelta;
-    const NumericType xMax = static_cast<NumericType>(maxIdx[0]) * gridDelta;
-    const NumericType yMin = static_cast<NumericType>(minIdx[1]) * gridDelta;
-    const NumericType yMax = static_cast<NumericType>(maxIdx[1]) * gridDelta;
-    const NumericType zMin = static_cast<NumericType>(minIdx[2]) * gridDelta;
-    const NumericType zMax = static_cast<NumericType>(maxIdx[2]) * gridDelta;
+    const NumericType gridDelta = static_cast<NumericType>(grid.getGridDelta());
+    NumericType xMin, xMax, yMin, yMax, zMin, zMax;
+    if (boundsOrNull) {
+      xMin = boundsOrNull[0];
+      xMax = boundsOrNull[1];
+      yMin = boundsOrNull[2];
+      yMax = boundsOrNull[3];
+      zMin = boundsOrNull[4];
+      zMax = boundsOrNull[5];
+    } else {
+      const auto &minIdx = grid.getMinBounds();
+      const auto &maxIdx = grid.getMaxBounds();
+      xMin = static_cast<NumericType>(minIdx[0]) * gridDelta;
+      xMax = static_cast<NumericType>(maxIdx[0]) * gridDelta;
+      yMin = static_cast<NumericType>(minIdx[1]) * gridDelta;
+      yMax = static_cast<NumericType>(maxIdx[1]) * gridDelta;
+      zMin = static_cast<NumericType>(minIdx[2]) * gridDelta;
+      zMax = static_cast<NumericType>(maxIdx[2]) * gridDelta;
+    }
     const NumericType xExtent = xMax - xMin;
     const NumericType yExtent = yMax - yMin;
     const NumericType zExtent = zMax - zMin;
@@ -201,22 +264,25 @@ public:
       throw std::runtime_error(
           "LevelSetToMeshConverter<3>: degenerate domain bounds");
     }
-    const int nx = std::max(1, static_cast<int>(std::round(xExtent / gridDelta)));
-    const int ny = std::max(1, static_cast<int>(std::round(yExtent / gridDelta)));
-    const int nz = std::max(1, static_cast<int>(std::round(zExtent / gridDelta)));
+    const int nx =
+        std::max(1, static_cast<int>(std::round(xExtent / gridDelta)));
+    const int ny =
+        std::max(1, static_cast<int>(std::round(yExtent / gridDelta)));
+    const int nz =
+        std::max(1, static_cast<int>(std::round(zExtent / gridDelta)));
 
-    auto mesh = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian3D(
-        nx, ny, nz, mfem::Element::TETRAHEDRON,
-        /*sx*/ static_cast<mfem::real_t>(xExtent),
-        /*sy*/ static_cast<mfem::real_t>(yExtent),
-        /*sz*/ static_cast<mfem::real_t>(zExtent)));
-    mesh->Transform([xMin, yMin, zMin](const mfem::Vector &in,
-                                       mfem::Vector &out) {
-      out.SetSize(3);
-      out(0) = in(0) + xMin;
-      out(1) = in(1) + yMin;
-      out(2) = in(2) + zMin;
-    });
+    auto mesh = std::make_unique<mfem::Mesh>(
+        mfem::Mesh::MakeCartesian3D(nx, ny, nz, mfem::Element::TETRAHEDRON,
+                                    /*sx*/ static_cast<mfem::real_t>(xExtent),
+                                    /*sy*/ static_cast<mfem::real_t>(yExtent),
+                                    /*sz*/ static_cast<mfem::real_t>(zExtent)));
+    mesh->Transform(
+        [xMin, yMin, zMin](const mfem::Vector &in, mfem::Vector &out) {
+          out.SetSize(3);
+          out(0) = in(0) + xMin;
+          out(1) = in(1) + yMin;
+          out(2) = in(2) + zMin;
+        });
 
     MeshAttributes attrs;
     const auto materialMap = domain.getMaterialMap();
@@ -230,11 +296,10 @@ public:
     mfem::Vector center(3);
     for (int e = 0; e < mesh->GetNE(); ++e) {
       mesh->GetElementCenter(e, center);
-      const int attr = attributeAtPoint3(
-          levelSets, grid, gridDelta, xMin, yMin, zMin,
-          static_cast<NumericType>(center(0)),
-          static_cast<NumericType>(center(1)),
-          static_cast<NumericType>(center(2)));
+      const int attr = attributeAtPoint3(levelSets, grid, gridDelta,
+                                         static_cast<NumericType>(center(0)),
+                                         static_cast<NumericType>(center(1)),
+                                         static_cast<NumericType>(center(2)));
       mesh->SetAttribute(e, attr);
     }
     mesh->SetAttributes();
@@ -246,19 +311,17 @@ private:
 
   static int attributeAtPoint3(const std::vector<LsPtr> &levelSets,
                                const viennahrle::Grid<3> &grid,
-                               NumericType gridDelta, NumericType xMin,
-                               NumericType yMin, NumericType zMin,
-                               NumericType x, NumericType y, NumericType z) {
+                               NumericType gridDelta, NumericType x,
+                               NumericType y, NumericType z) {
+    // Absolute grid index space: coordinate = index * gridDelta. Do NOT
+    // subtract the mesh minimum — ConstSparseIterator expects index coords.
     viennahrle::Index<3> idx;
-    idx[0] = static_cast<viennahrle::IndexType>(
-        std::round((x - xMin) / gridDelta));
-    idx[1] = static_cast<viennahrle::IndexType>(
-        std::round((y - yMin) / gridDelta));
-    idx[2] = static_cast<viennahrle::IndexType>(
-        std::round((z - zMin) / gridDelta));
+    idx[0] = static_cast<viennahrle::IndexType>(std::round(x / gridDelta));
+    idx[1] = static_cast<viennahrle::IndexType>(std::round(y / gridDelta));
+    idx[2] = static_cast<viennahrle::IndexType>(std::round(z / gridDelta));
     for (int d = 0; d < 3; ++d)
-      idx[d] = std::clamp<viennahrle::IndexType>(
-          idx[d], grid.getMinBounds(d), grid.getMaxBounds(d));
+      idx[d] = std::clamp<viennahrle::IndexType>(idx[d], grid.getMinBounds(d),
+                                                 grid.getMaxBounds(d));
     for (std::size_t i = 0; i < levelSets.size(); ++i) {
       viennahrle::ConstSparseIterator<viennahrle::Domain<NumericType, 3>> it(
           levelSets[i]->getDomain(), idx);
