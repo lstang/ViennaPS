@@ -1,0 +1,68 @@
+# Configure speed on this workstation
+
+Measured 2026-12-12 on the fork (MSVC 19.44, CMake + Visual Studio 17 generator,
+MFEM 4.9.1 prebuilt at `F:/dev/mfem/build`, deps pre-installed in
+`F:/dev/vcpkg/installed/x64-windows`).
+
+| Configure | Wall time |
+|---|---|
+| `find_package(mfem)` alone, prebuilt MFEM, no toolchain | **14 s** |
+| Same 2-file probe **with** the vcpkg toolchain | **> 583 s** (killed, still detecting compiler features) |
+| Full project, **no** vcpkg toolchain, `CMAKE_PREFIX_PATH` to the installed tree | **108 s** (cold), **65 s** (re-run) |
+| Full project **with** the vcpkg toolchain (`build/`) | **698 s** and **922 s** (two runs) |
+
+The MFEM package config does run `find_dependency(CUDAToolkit)` whenever MFEM
+was built with CUDA (`F:/dev/mfem/build/mfemConfig.cmake:116`), but that is
+*not* the cost: the MFEM-only probe above includes it and finishes in 14 s.
+The cost is the vcpkg toolchain, which re-runs the compiler checks and
+resolves every package for a project that already links pre-installed
+libraries.
+
+## Recommended command (pre-installed deps)
+
+```powershell
+cmake -B build -DCMAKE_PREFIX_PATH=F:/dev/vcpkg/installed/x64-windows -DVIENNAPS_BUILD_TESTS=ON
+```
+
+This is enough on this machine: `CMakeLists.txt` already hardcodes the MFEM
+path, the vcpkg ZLIB/`VTK` locations and the SUNDIALS install
+(`F:/dev/sundials_build/install`), and the configure log confirms the same
+capabilities as the toolchain variant:
+
+```
+-- [ViennaPS] Found MFEM 4.9.1 for multiphysics fields at f:/dev/mfem/build
+-- [ViennaPS] MFEM built with CUDA support; CUDAToolkit probe skipped (VIENNAPS_USE_GPU=OFF)
+-- [ViennaPS] Found SUNDIALS for time integration
+-- [ViennaPS] Using system VTK 9.3.20231030
+-- [ViennaPS] Applied ViennaRay OpenMP reduction patch (MSVC libomp 'OMP: Error #132')
+```
+
+Add `-DVIENNAPS_BUILD_EXAMPLES=ON` when examples are needed; every other
+option from the documented build command still applies.
+
+## When the toolchain is still the right choice
+
+- `VCPKG_MANIFEST_INSTALL=ON`, i.e. vcpkg builds the `vcpkg.json` dependencies
+  from scratch (clean-room machines, CI images).
+- A machine where the dependency tree lives somewhere the toolchain computes
+  but `CMAKE_PREFIX_PATH` does not cover.
+- Building against a vcpkg triplet other than `x64-windows`.
+
+In all three cases the toolchain is what supplies the triplet and the
+`installed/` layout, and the slower configure is the price of that.
+
+## Switching an existing build directory
+
+The generator files are tied to the configure that produced them. To move an
+existing tree from the toolchain to the prefix-path variant, delete the build
+directory (or at least its `CMakeCache.txt` and `CMakeFiles/`) and configure
+fresh; an in-place reconfigure keeps the old toolchain cache entries. A fresh
+directory then needs one full rebuild, which is the usual cost.
+
+## Residual items
+
+- `find_dependency(CUDAToolkit)` in MFEM's package config still runs when
+  `VIENNAPS_USE_GPU=ON`; that path is unchanged and appropriate there.
+- If a future dependency starts relying on a variable only the vcpkg toolchain
+  defines, the fast command will fail at configure time with a normal
+  `find_package` error, not silently.
