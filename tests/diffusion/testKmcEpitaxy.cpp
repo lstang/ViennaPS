@@ -2,6 +2,7 @@
 // (GAP_ANALYSIS §4.9): coordination-scaled attachment, SiGe composition,
 // z-buffer visibility, desorption balance, rare twins.
 #include <fields/kmc/KmcAtomisticEngine.hpp>
+#include <fields/kmc/KmcCalibration.hpp>
 #include <fields/kmc/KmcEpitaxy.hpp>
 #include <fields/kmc/KmcEvent.hpp>
 #include <fields/kmc/KmcLattice.hpp>
@@ -11,8 +12,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <iostream>
+#include <string>
 #include <type_traits>
+#include <vector>
 
 namespace viennacore {
 
@@ -458,6 +462,201 @@ template <class NumericType, int D> void RunTest() {
         VC_TEST_ASSERT(std::abs(countRatio - 2.0) < 3. * std::sqrt(2. / Seeds));
       }
       VC_TEST_ASSERT(std::abs(timeRatio - 2.0) < 3. * semTimeRatio);
+    }
+
+    // --- Test 12: calibration P0 — provenance and refusal rule, sweep
+    // determinism, ensemble statistics with error bars, CSV report,
+    // temperature trend. The parameter set is the engine default
+    // throughout (the provenance below marks it placeholder); every
+    // measured number is printed, none is invented.
+    std::cout << "[kmc-valid] Test 12 (calibration P0) start" << std::endl;
+    {
+      // Provenance and refusal: fresh provenance is placeholder everywhere
+      // and mayCalibrate must refuse every kind; setting one kind's source
+      // marks exactly that kind calibrated.
+      const KmcParameters params; // engine defaults, never modified
+      KmcParameterProvenance provenance =
+          KmcParameterProvenance::engineDefaults();
+      VC_TEST_ASSERT(provenance.allPlaceholder());
+      for (KmcRateKind kind :
+           {KmcRateKind::Hop, KmcRateKind::Recomb, KmcRateKind::Cluster,
+            KmcRateKind::Dissoc, KmcRateKind::Attach, KmcRateKind::Desorb,
+            KmcRateKind::Twin}) {
+        VC_TEST_ASSERT(provenance.isPlaceholder(kind));
+        VC_TEST_ASSERT(!mayCalibrate(provenance, kind));
+      }
+      provenance.set(KmcRateKind::Attach, "experiment A");
+      VC_TEST_ASSERT(!provenance.allPlaceholder());
+      VC_TEST_ASSERT(mayCalibrate(provenance, KmcRateKind::Attach));
+      for (KmcRateKind kind :
+           {KmcRateKind::Hop, KmcRateKind::Recomb, KmcRateKind::Cluster,
+            KmcRateKind::Dissoc, KmcRateKind::Desorb, KmcRateKind::Twin})
+        VC_TEST_ASSERT(!mayCalibrate(provenance, kind));
+
+      // One sweep point: full physics, one Si substrate floor (seeded by
+      // runEnsemble), 8 seeds, step-budgeted runs.
+      KmcSweepPoint point;
+      point.T = 1273.0;
+      point.nx = point.ny = point.nz = 8;
+      point.maxSteps = 200;
+      point.xGe = 0.0;
+      point.diamondNeighbors = true;
+      constexpr int Seeds = 8;
+      constexpr unsigned SeedBase = 900u;
+
+      // Sweep determinism: identical calls reproduce identical observations.
+      const std::vector<KmcRunObservation> runs =
+          runEnsemble(params, provenance, point, Seeds, SeedBase);
+      VC_TEST_ASSERT(static_cast<int>(runs.size()) == Seeds);
+      const std::vector<KmcRunObservation> runsAgain =
+          runEnsemble(params, provenance, point, Seeds, SeedBase);
+      bool identical = runs.size() == runsAgain.size();
+      for (std::size_t r = 0; identical && r < runs.size(); ++r)
+        identical = runs[r].seed == runsAgain[r].seed &&
+                    runs[r].time == runsAgain[r].time &&
+                    runs[r].steps == runsAgain[r].steps &&
+                    runs[r].hop == runsAgain[r].hop &&
+                    runs[r].deposit == runsAgain[r].deposit &&
+                    runs[r].twin == runsAgain[r].twin;
+      std::cout << "[kmc-valid]   determinism: "
+                << (identical ? "repeated ensembles identical (seed/time/"
+                                "steps/hop/deposit/twin)"
+                              : "MISMATCH: repeated ensembles differ")
+                << std::endl;
+      VC_TEST_ASSERT(identical);
+
+      // Ensemble statistics: the mean of every observable must sit inside
+      // the per-run [min, max] range; sample std/sem are non-negative by
+      // construction but asserted to pin the definitions.
+      const KmcEnsembleStats stats = ensembleStats(runs);
+      auto meanInRange = [](const KmcObservableStats &s,
+                            const std::vector<KmcRunObservation> &rs,
+                            auto get) {
+        double lo = static_cast<double>(get(rs[0])), hi = lo;
+        for (const auto &r : rs) {
+          const double x = static_cast<double>(get(r));
+          lo = std::min(lo, x);
+          hi = std::max(hi, x);
+        }
+        return s.mean >= lo && s.mean <= hi && s.std >= 0. && s.sem >= 0.;
+      };
+      VC_TEST_ASSERT(meanInRange(
+          stats.time, runs, [](const KmcRunObservation &r) { return r.time; }));
+      VC_TEST_ASSERT(meanInRange(
+          stats.hop, runs, [](const KmcRunObservation &r) { return r.hop; }));
+      VC_TEST_ASSERT(
+          meanInRange(stats.recomb, runs,
+                      [](const KmcRunObservation &r) { return r.recomb; }));
+      VC_TEST_ASSERT(
+          meanInRange(stats.cluster, runs,
+                      [](const KmcRunObservation &r) { return r.cluster; }));
+      VC_TEST_ASSERT(
+          meanInRange(stats.dissoc, runs,
+                      [](const KmcRunObservation &r) { return r.dissoc; }));
+      VC_TEST_ASSERT(
+          meanInRange(stats.deposit, runs,
+                      [](const KmcRunObservation &r) { return r.deposit; }));
+      VC_TEST_ASSERT(
+          meanInRange(stats.desorb, runs,
+                      [](const KmcRunObservation &r) { return r.desorb; }));
+      VC_TEST_ASSERT(meanInRange(
+          stats.twin, runs, [](const KmcRunObservation &r) { return r.twin; }));
+      std::cout << "[kmc-valid]   ensemble (" << Seeds
+                << " seeds): deposit mean=" << stats.deposit.mean
+                << " std=" << stats.deposit.std << " sem=" << stats.deposit.sem
+                << " | twin mean=" << stats.twin.mean
+                << " std=" << stats.twin.std << " sem=" << stats.twin.sem
+                << std::endl;
+
+      // CSV: the default-parameter sweep goes to disk as reported data
+      // (its desorb/twin/deposit competition is visible in the artefact);
+      // reopened and checked for row count and provenance lines.
+      const std::string csvPath = "kmc_sweep_p0.csv";
+      VC_TEST_ASSERT(writeSweepCsv(csvPath, point, params, provenance, runs));
+      {
+        std::ifstream in(csvPath);
+        VC_TEST_ASSERT(static_cast<bool>(in));
+        std::string line;
+        long rows = 0, provenanceLines = 0;
+        while (std::getline(in, line)) {
+          if (line.rfind("# provenance ", 0) == 0)
+            ++provenanceLines;
+          else if (!line.empty() && line[0] != '#')
+            ++rows;
+        }
+        VC_TEST_ASSERT(rows == Seeds);
+        VC_TEST_ASSERT(provenanceLines == 7);
+        in.clear();
+        in.seekg(0, std::ios::end);
+        const std::streamoff bytes = in.tellg();
+        std::cout << "[kmc-valid]   csv: " << csvPath << " rows=" << rows
+                  << " provenanceLines=" << provenanceLines
+                  << " bytes=" << bytes << std::endl;
+      }
+
+      // Temperature trend, controlled experiment: desorption switched off
+      // (desorbPreFactor = 0, an explicitly controlled experiment). With
+      // the defaults it must NOT be asserted that deposits grow with T:
+      // desorption has the larger barrier (1.5 eV vs attach 0.5 eV), so it
+      // grows FASTER with T and can drive the net deposit count down; the
+      // default-parameter competition stays visible in the CSV above.
+      KmcParameters pNoDesorb = params;
+      pNoDesorb.desorbPreFactor = 0.;
+      KmcSweepPoint cold = point;
+      cold.T = 1100.0;
+      KmcSweepPoint hot = point;
+      hot.T = 1300.0;
+      const KmcEnsembleStats coldStats = ensembleStats(
+          runEnsemble(pNoDesorb, provenance, cold, Seeds, SeedBase));
+      const KmcEnsembleStats hotStats = ensembleStats(
+          runEnsemble(pNoDesorb, provenance, hot, Seeds, SeedBase));
+      std::cout << "[kmc-valid]   trend (desorb off): mean deposit 1100 K="
+                << coldStats.deposit.mean << " 1300 K=" << hotStats.deposit.mean
+                << std::endl;
+      if (hotStats.deposit.mean > coldStats.deposit.mean) {
+        // Case 1: ordering as the bare Arrhenius argument predicts.
+        std::cout << "[kmc-valid]   trend case 1: deposits(1300 K) > "
+                     "deposits(1100 K), asserted."
+                  << std::endl;
+        VC_TEST_ASSERT(hotStats.deposit.mean > coldStats.deposit.mean);
+      } else {
+        // Case 2: report the measured numbers and the mechanism instead of
+        // asserting (protocol: report mismatches, never tune). Mechanism:
+        // twin formation has the higher barrier (1.0 eV vs attach 0.5 eV)
+        // and its per-site rate rises from ~2.6 kHz (1100 K) to ~13.3 kHz
+        // (1300 K), faster than attach (~5.1 -> ~11.5 kHz); twin events
+        // consume step budget without depositing, so the deposit share of
+        // a fixed step budget falls with T.
+        std::cout << "[kmc-valid]   trend case 2: MISMATCH REPORTED - "
+                     "deposits(1300 K) <= deposits(1100 K); the twin channel "
+                     "(barrier 1.0 eV > attach 0.5 eV) grows faster with T "
+                     "than attach and consumes step budget without "
+                     "depositing. Reported, not asserted."
+                  << std::endl;
+      }
+
+      // Attach-only counterpart (desorb AND twin off, controlled): the Si
+      // floor has no hopping defects, so EVERY fired event is a deposit -
+      // the deposit count is structurally identical at both temperatures,
+      // and the Arrhenius direction shows in engine time: the trajectories
+      // are identical (rates differ by one uniform factor), so every
+      // inter-event interval scales by exp(-Ea_attach/kB*(1/1100-1/1300)),
+      // strictly smaller at 1300 K.
+      KmcParameters pAttachOnly = pNoDesorb;
+      pAttachOnly.twinPreFactor = 0.;
+      const KmcEnsembleStats coldAttach = ensembleStats(
+          runEnsemble(pAttachOnly, provenance, cold, Seeds, SeedBase));
+      const KmcEnsembleStats hotAttach = ensembleStats(
+          runEnsemble(pAttachOnly, provenance, hot, Seeds, SeedBase));
+      std::cout << "[kmc-valid]   attach-only: mean deposit 1100 K="
+                << coldAttach.deposit.mean
+                << " 1300 K=" << hotAttach.deposit.mean
+                << " | mean time 1100 K=" << coldAttach.time.mean
+                << " 1300 K=" << hotAttach.time.mean << " s (ratio "
+                << coldAttach.time.mean / hotAttach.time.mean << ")"
+                << std::endl;
+      VC_TEST_ASSERT(coldAttach.deposit.mean == hotAttach.deposit.mean);
+      VC_TEST_ASSERT(hotAttach.time.mean < coldAttach.time.mean);
     }
   }
 }

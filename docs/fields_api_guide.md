@@ -267,6 +267,18 @@ wall). A wall-free measurement needs `sqrt(6Dt) <= min(nx,ny,nz)/4 · a0`;
 `testKmcEpitaxy` prints that margin for every run and asserts only on
 margin-compliant boxes.
 
+`KmcCalibration.hpp` (P0 of the calibration toolchain, see
+`docs/kmc_calibration.md`) sits on top for empirical work: parameter
+provenance per rate kind (`KmcParameterProvenance`, with the rule that a
+`placeholder` value is an engine default, never calibrated), the
+`runEnsemble` sweep runner (one engine per seed on a Si-floored lattice,
+step-budgeted, deterministic), seed-ensemble statistics with mean / sample
+std / standard error, the `writeSweepCsv` report consumed by a later fit
+(P2), and the refusal rule `mayCalibrate()` — P2 must call it before
+touching data, and it returns false for every engine-default kind. The
+calibration layer contains no experimental constants: fitting requires a
+user-supplied CSV with `source` fields.
+
 ---
 
 ## 7. Process-level entry points
