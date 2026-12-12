@@ -92,3 +92,15 @@ The toolchain-configured tree already has a copy at `build/tests/msmpi.dll`:
 copy it next to the fast tree's executables (`build/tests/`). Verified
 2026-12-12: PATH alone still failed for those five tests; after copying
 `msmpi.dll`, the whole suite was 45/45 in 43.6 s.
+
+`tests/CMakeLists.txt` now stages `msmpi.dll` automatically: it searches
+`VIENNAPS_MSMPI_DLL` (cache path), the Microsoft MPI install directories and
+a copy left in `build/tests`, and copies the file next to the test
+executables as a `POST_BUILD` step of `ViennaPS_Tests`. The configure log
+prints `[ViennaPS] Staging msmpi.dll for the test executables`; when MFEM is
+MPI-enabled and no copy is found it warns with the
+`-DVIENNAPS_MSMPI_DLL=<path>` remedy instead of failing.
+
+Verified 2026-12-12 in a prefix-path tree with the hand-copied DLL deleted:
+configure 67 s printed the staging line, the build placed `msmpi.dll` in
+`build/tests`, and the suite ran 45/45.
