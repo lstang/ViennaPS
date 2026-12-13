@@ -17,7 +17,10 @@
 /// the profile's `depthMax` exceeds the mesh extent along the depth axis.
 /// The caller must then build a deeper mesh, e.g. via
 /// `LevelSetToMeshConverter::convert(domain, bounds)` or
-/// `psDiffusion::setMeshBounds`.
+/// `psDiffusion::setMeshBounds`. Seeding also throws when the engine mesh
+/// does not end at the surface (depth-axis top = 0): a domain extending
+/// above the surface would dilute the seed and the dose rescale would
+/// inflate the covered part (see `projectDepthProfile`).
 ///
 /// Stateless: adds no solver or assembly code. GAP_ANALYSIS §4.3:
 /// commercial tools feed implant damage into the anneal step
@@ -46,7 +49,8 @@ public:
   /// physical depth (surface at 0, substrate negative) with the engine
   /// mesh's own box, and the field integral is rescaled to the profile's
   /// total dose (dose conservation per species). Throws when the implant
-  /// range exceeds the mesh depth.
+  /// range exceeds the mesh depth or the mesh does not end at the surface
+  /// (see `projectDepthProfile`).
   static void seedFromBca(DiffusionEngine<NumericType, 2> &engine,
                           const MCBcaResult<NumericType> &result) {
     const auto bounds = meshBounds(engine);
@@ -65,7 +69,9 @@ public:
   /// profile is treated as spanning the full mesh depth along `D-1`
   /// (y in 2D): bin `i` covers `[i*dz, (i+1)*dz)` with
   /// `dz = depthMax / profile.size()`, where `depthMax` is the mesh extent
-  /// along the depth axis. Throws when the engine has no mesh.
+  /// along the depth axis. Throws when the engine has no mesh or the mesh
+  /// does not end at the surface (top = 0): the profile spans the full mesh
+  /// depth, so the surface must be the domain top.
   static void seedSpecies(DiffusionEngine<NumericType, 2> &engine,
                           const std::string &name,
                           const std::vector<NumericType> &profile) {

@@ -252,7 +252,15 @@ public:
   void setForceImplicitEuler(bool on) { forceImplicitEuler_ = on; }
 
   /// Enable dual-species segregation operator-split after each time step.
-  void setEnableSegregationSplit(bool on) { enableSegregationSplit_ = on; }
+  /// An explicit call always wins: without one, the split auto-enables at
+  /// solve() time when any registered model is a Segregation model
+  /// (DiffusionModel::isSegregation). Passing false disables the split
+  /// even for Segregation models (e.g. to compare against the coupled
+  /// assembly path).
+  void setEnableSegregationSplit(bool on) {
+    enableSegregationSplit_ = on;
+    segregationSplitExplicit_ = true;
+  }
 
   /// Sub-cycling: take `n` micro-steps of size dtMax/n per outer step budget.
   void setSubCycles(int n) { subCycles_ = std::max(1, n); }
@@ -365,6 +373,21 @@ public:
     // list changed since setPhysics(). This is cheap (only allocates
     // missing entries) and avoids dangling pointers in `allSpecies_`.
     ensureSpeciesGrids();
+
+    // Auto-enable the segregation operator split when any registered
+    // model is a Segregation model (psDiffusion constructs the engine
+    // inside applyModel, so its users cannot call
+    // setEnableSegregationSplit in time). Re-derived per solve() so
+    // models registered after setPhysics() are still seen; an explicit
+    // setter call takes precedence.
+    if (!segregationSplitExplicit_) {
+      enableSegregationSplit_ = false;
+      for (const auto &model : physics_->models())
+        if (model && model->isSegregation()) {
+          enableSegregationSplit_ = true;
+          break;
+        }
+    }
 
     // Time-integration path selection.
     //
@@ -756,7 +779,26 @@ private:
       const double targetTime = std::min(t + dt, tFinal);
       dt = targetTime - t;
       cvode->SetMaxStep(tFinal - t);
+      const double tBefore = t;
       cvode->Step(state, t, dt);
+
+      // Operator-split segregation (dual-species interface exchange) -
+      // the same post-step hook the implicit-Euler path applies. Sync the
+      // packed state into the species GridFunctions, exchange, and repack
+      // so the next CVODE step starts from the exchanged state.
+      if (enableSegregationSplit_) {
+        for (int s = 0; s < nSpecies; ++s) {
+          auto &gf = *allSpecies_[names[s]];
+          mfem::Vector block(state.GetData() + s * ndof, ndof);
+          gf = block;
+        }
+        applySegregationOperatorSplit(t - tBefore);
+        for (int s = 0; s < nSpecies; ++s) {
+          auto &gf = *allSpecies_[names[s]];
+          mfem::Vector block(state.GetData() + s * ndof, ndof);
+          block = gf;
+        }
+      }
 
       // Runtime AMR checkpoint on the CVODE path (segment restart):
       // 1) sync the live packed state into the species GridFunctions —
@@ -1035,6 +1077,9 @@ private:
   bool forceImplicitEuler_ = false;
   bool usedImplicitEuler_ = false;
   bool enableSegregationSplit_ = false;
+  /// Set by an explicit setEnableSegregationSplit() call; suppresses the
+  /// per-solve auto-enable (explicit user setting wins).
+  bool segregationSplitExplicit_ = false;
   int subCycles_ = 1;
   bool enableJacobian_ = false;
   int jacobianCalls_ = 0;

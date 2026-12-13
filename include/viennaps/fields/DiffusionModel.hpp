@@ -52,6 +52,12 @@ class DiffusionModel {
 public:
   virtual ~DiffusionModel() = default;
 
+  /// Type tag: does this model implement two-material interface
+  /// segregation? The engine consults this at solve() time to auto-enable
+  /// its operator-split exchange; an explicit
+  /// DiffusionEngine::setEnableSegregationSplit() call takes precedence.
+  virtual bool isSegregation() const { return false; }
+
   virtual void setup(const MeshAttributes& attrs, NumericType T) {
     attrs_ = &attrs;
     T_ = T;

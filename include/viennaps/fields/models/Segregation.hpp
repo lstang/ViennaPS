@@ -199,6 +199,8 @@ public:
     cond_.setSegregationCoefficient(m, k0);
   }
 
+  bool isSegregation() const override { return true; }
+
   SegregationCondition<NumericType> &condition() { return cond_; }
   const SegregationCondition<NumericType> &condition() const { return cond_; }
 

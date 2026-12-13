@@ -5,7 +5,9 @@
 /// When VIENNAPS_HAS_MFEM:
 ///   - Builds vector H1 FE space (dim components)
 ///   - Assembles ElasticityIntegrator (lambda, mu)
-///   - Applies traction BCs on boundary attributes (mask edge / free surface proxy)
+///   - Applies traction BCs on boundary attributes (all boundaries by
+///     default; setTractionAttribute restricts the load to one attribute,
+///     e.g. mask edge / free surface)
 ///   - Recovers hydrostatic + von Mises proxies into PhysicsField species
 ///
 /// Without MFEM: falls back to ElasticStressKernel-style Hooke hydrostatic set.
@@ -35,7 +37,10 @@ public:
   void setTemperature(NumericType T) { T_ = T; }
   void setMismatchStrain(NumericType e) { mismatch_ = e; }
   void setTractionMagnitude(NumericType t) { traction_ = t; }
-  /// Boundary attribute id that receives traction (default 1).
+  /// Boundary attribute id that receives traction. 0 (default) loads ALL
+  /// boundary attributes (legacy behaviour); a positive id restricts the
+  /// traction to that attribute (MFEM attributes are 1-based). If the id
+  /// does not exist in the mesh, no boundary receives traction.
   void setTractionAttribute(int attr) { tractionAttr_ = attr; }
 
   void setup() override {
@@ -107,7 +112,7 @@ private:
   NumericType E_ = 130, nu_ = 0.28, lambda_ = 0, mu_ = 0;
   NumericType mismatch_ = NumericType(0.002);
   NumericType traction_ = NumericType(10); // MPa-ish
-  int tractionAttr_ = 1;
+  int tractionAttr_ = 0; // 0 = all boundaries (legacy); >0 = that attribute
   NumericType lastEnergy_ = 0;
   bool usedMfem_ = false;
 
@@ -156,6 +161,7 @@ private:
       mesh->SetAttributes();
     }
     mfem::Array<int> ess_bdr;
+    mfem::Array<int> traction_bdr;
     if (mesh->bdr_attributes.Size() > 0) {
       ess_bdr.SetSize(mesh->bdr_attributes.Max());
       ess_bdr = 0;
@@ -163,7 +169,20 @@ private:
       if (ess_bdr.Size() >= 2) {
         ess_bdr[ess_bdr.Size() - 1] = 1; // essential on last attr
       }
-      b.AddBoundaryIntegrator(new mfem::VectorBoundaryLFIntegrator(traction));
+      // Traction marker: 0 (never set) keeps the legacy load on ALL
+      // boundaries; setTractionAttribute restricts it to one attribute.
+      // The marker array must outlive b.Assemble(), which dereferences it.
+      if (tractionAttr_ > 0) {
+        traction_bdr.SetSize(mesh->bdr_attributes.Max());
+        traction_bdr = 0;
+        if (tractionAttr_ <= traction_bdr.Size())
+          traction_bdr[tractionAttr_ - 1] = 1;
+      }
+      if (traction_bdr.Size() > 0)
+        b.AddBoundaryIntegrator(new mfem::VectorBoundaryLFIntegrator(traction),
+                                traction_bdr);
+      else
+        b.AddBoundaryIntegrator(new mfem::VectorBoundaryLFIntegrator(traction));
     }
     b.Assemble();
 

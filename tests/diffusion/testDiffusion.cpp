@@ -52,9 +52,12 @@
 #include <fields/models/TedInitializer.hpp>
 #include <fields/models/VacancyCluster.hpp>
 #include <geometries/psMakePlane.hpp>
+#include <geometries/psMakeStack.hpp>
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <models/psDiffusion.hpp>
+#include <process/psProcess.hpp>
 #include <psDomain.hpp>
 #include <random>
 #include <set>
@@ -1562,6 +1565,73 @@ void TestParityGapClosures() {
     VC_TEST_ASSERT(engR.recombCount() > 0);
   }
 
+  // Stale event-list cache regression: a flag setter called AFTER the
+  // first step() must invalidate the per-site event lists. Setup: every
+  // rate prefactor is 0 except attach (1e6, barrier 0) and epitaxy is
+  // off, so the initial cache build has zero total rate. On a 2-site
+  // lattice (site 0 occupied Si, site 1 empty) the only possible event is
+  // a Deposit at site 1 (coordination c=1 of 6 -> rate 1e6/6), so after
+  // enabling epitaxy exactly one step performs exactly one deposit.
+  {
+    KmcLattice lat;
+    lat.resize(2, 1, 1);
+    lat.at(0, 0, 0).occupied = true;
+    lat.at(0, 0, 0).species = KmcSi;
+    KmcParameters p;
+    p.T = 1000.0;
+    p.attachPreFactor = 1e6;
+    p.attachBarrier = 0.0;
+    p.hopPreFactor = 0;
+    p.recombPreFactor = 0;
+    p.clusterPreFactor = 0;
+    p.dissocPreFactor = 0;
+    p.desorbPreFactor = 0;
+    p.twinPreFactor = 0;
+    KmcAtomisticEngine eng(42);
+    eng.setLattice(lat);
+    eng.setParameters(p);
+    VC_TEST_ASSERT(!eng.step()); // nothing enabled: no events at all
+    VC_TEST_ASSERT(eng.depositCount() == 0);
+    eng.setEpitaxyEnabled(true); // must rebuild the (empty) event cache
+    VC_TEST_ASSERT(eng.step());  // the new Deposit class must be pickable
+    VC_TEST_ASSERT(eng.depositCount() == 1);
+    std::cout << "[kmc-cache] depositAfterEnable=" << eng.depositCount()
+              << " (exactly 1: single eligible site, rate 1e6/6)\n";
+    VC_TEST_ASSERT(eng.lattice().at(1, 0, 0).occupied);
+    VC_TEST_ASSERT(eng.lattice().at(1, 0, 0).species == KmcSi);
+    VC_TEST_ASSERT(!eng.step()); // lattice full again: total rate 0
+    VC_TEST_ASSERT(eng.depositCount() == 1);
+  }
+
+  // Float instantiation probe: the MFEM diffusion stack is only
+  // instantiated for double elsewhere, which is how the past float defect
+  // (GDS Plane<NumericType,3> fed a double[3]) shipped unnoticed. The
+  // dead pointer forces compile-time instantiation of Diffusion<float,2>;
+  // the small solve exercises float linkage at runtime. Uniform 1e18 on
+  // the 1x1 mesh with zero-flux default BCs conserves dose = C*area.
+  {
+    [[maybe_unused]] Diffusion<float, 2> *floatProbe = nullptr;
+    MeshAttributes fAttrs;
+    fAttrs.setAttributeName(1, "Si");
+    DiffusionEngine<float, 2> engF;
+    engF.setMesh(std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+                     2, 2, mfem::Element::TRIANGLE)),
+                 fAttrs);
+    auto fModel = std::make_shared<ConstantDiffusion<float>>("Boron");
+    fModel->setDiffusivity(/*D0*/ 1e-12f, /*Ea_eV*/ 0.0f);
+    DiffusionPhysics<float> fPhys;
+    fPhys.addSpecies("Boron");
+    fPhys.addModel(fModel);
+    fPhys.setTemperature(1100.0f);
+    engF.setPhysics(fPhys);
+    engF.initializeSpecies("Boron", 1e18f);
+    engF.setForceImplicitEuler(true);
+    engF.solve(0.0f, 0.01f, 0.01f);
+    const float dose = engF.getIntegral("Boron");
+    std::cout << "[float-engine] dose=" << dose << "\n";
+    VC_TEST_ASSERT(std::abs(dose - 1e18f) / 1e18f < 0.02f);
+  }
+
   std::cout << "[parity-gap-closures] PASS\n";
 #else
   std::cout << "[parity-gap-closures] skipped (no MFEM)\n";
@@ -1862,6 +1932,96 @@ void TestProductionSegregationEngine() {
   const double ratio = (cSi > 0.0) ? (cOx / cSi) : 0.0;
 
   std::cout << "[prod-segregation] dose0=" << dose0 << " dose1=" << dose1
+            << " relDose=" << relDose << " C_Si=" << cSi << " C_Ox=" << cOx
+            << " ratio=" << ratio << " m=" << m << "\n";
+  VC_TEST_ASSERT(relDose < 0.01);
+  VC_TEST_ASSERT(std::abs(ratio - m) / m < 0.05);
+}
+
+/// Production criterion 1 driven through the psDiffusion process-model
+/// path: applyModel constructs the DiffusionEngine internally, so the
+/// segregation operator split can only come from the engine's auto-enable
+/// (a setEnableSegregationSplit call is impossible in time). Same
+/// invariants as TestProductionSegregationEngine: dose conserved and
+/// interface ratio C_Ox/C_Si -> m.
+void TestProductionSegregationProcessModel() {
+  const double gridDelta = 0.25;
+  const double xExtent = 2.0;
+  const double yExtent = 2.0;           // ignored in 2D
+  const double substrateHeight = -0.25; // on the -0.25 attribute-query line
+  const double layerHeight = 0.25;      // oxide plane at 0.0 covers the top
+  const double depthMax = 0.5;          // full declared depth: y in [-0.5, 0]
+  const double C0 = 1e18;
+  const double m = 0.1;
+  const double duration = 5.0;
+  // Surface-position contract: the depth axis must end at the surface
+  // (top = 0, substrate negative).
+  const std::array<double, 4> bounds = {-1.0, 1.0, -0.5, 0.0};
+
+  // Si substrate + one SiO2 layer -> two level sets -> attributes 1/2.
+  auto domain = Domain<double, 2>::New();
+  MakeStack<double, 2>(domain, gridDelta, xExtent, yExtent,
+                       /*numLayers=*/1, layerHeight, substrateHeight,
+                       /*holeRadius=*/0., /*trenchWidth=*/0.,
+                       /*maskHeight=*/0.)
+      .apply();
+
+  // Measure the converted mesh's per-material area (same explicit bounds
+  // applyModel will use) so the geometry is pinned down, not assumed.
+  LevelSetToMeshConverter<double, 2> converter;
+  auto converted = converter.convert(*domain, bounds);
+  double area[3] = {0.0, 0.0, 0.0};
+  for (int e = 0; e < converted.mesh->GetNE(); ++e) {
+    mfem::ElementTransformation *T =
+        converted.mesh->GetElementTransformation(e);
+    const mfem::IntegrationRule &ir =
+        mfem::IntRules.Get(T->GetGeometryType(), 2);
+    double vol = 0.0;
+    for (int i = 0; i < ir.GetNPoints(); ++i) {
+      const mfem::IntegrationPoint &ip = ir.IntPoint(i);
+      T->SetIntPoint(&ip);
+      vol += ip.weight * T->Weight();
+    }
+    area[converted.mesh->GetAttribute(e)] += vol;
+  }
+  std::cout << "[pm-segregation] areaSi=" << area[1] << " areaOx=" << area[2]
+            << "\n";
+  VC_TEST_ASSERT(area[1] > 0.0);
+  VC_TEST_ASSERT(area[2] > 0.0); // two materials required for segregation
+
+  auto model = SmartPointer<Diffusion<double, 2>>::New();
+  model->addSpecies("Boron_Si");
+  model->addSpecies("Boron_Ox");
+  model->addConstantDiffusion("Boron_Si", 1e-3, /*Ea_eV*/ 0.0);
+  model->addConstantDiffusion("Boron_Ox", 1e-3, /*Ea_eV*/ 0.0);
+  auto seg =
+      std::make_shared<Segregation<double>>("Boron_Si", "Boron_Ox", 1, 2);
+  seg->setSegregationCoefficient(m, /*k0=*/1.0);
+  model->addModel(seg); // registration must auto-enable the engine split
+  model->setTemperature(1273.0);
+  model->setTimeStep(0.1);
+  model->setMeshBounds(bounds);
+  // Depth seed: dose is rescaled to sum(profile) = C0 exactly (documented
+  // projection contract). Uniform over the full declared depth; the
+  // operator-split exchange homogenizes each material per step, so the
+  // initial placement inside the Si/oxide stack does not affect the
+  // equilibrium ratio.
+  model->seedDepthProfile("Boron_Si", {C0}, depthMax);
+  model->addNeumannBC("Boron_Si", "all", 0.0);
+  model->addNeumannBC("Boron_Ox", "all", 0.0);
+
+  Process<double, 2> process(domain, model, duration);
+  process.apply();
+  VC_TEST_ASSERT(std::abs(model->appliedDuration() - duration) < 1e-12);
+
+  const double dose = model->getDose("Boron_Si") + model->getDose("Boron_Ox");
+  const double expectedDose = C0; // sum(profile), see seedDepthProfile
+  const double relDose = std::abs(dose - expectedDose) / expectedDose;
+  const double cSi = model->engine()->meanOnAttribute("Boron_Si", 1);
+  const double cOx = model->engine()->meanOnAttribute("Boron_Ox", 2);
+  const double ratio = (cSi > 0.0) ? (cOx / cSi) : 0.0;
+
+  std::cout << "[pm-segregation] dose=" << dose << " expected=" << expectedDose
             << " relDose=" << relDose << " C_Si=" << cSi << " C_Ox=" << cOx
             << " ratio=" << ratio << " m=" << m << "\n";
   VC_TEST_ASSERT(relDose < 0.01);
@@ -3358,6 +3518,7 @@ int main() {
     TestDeepenedApis();
     TestDeepenedRobinEngine();
     TestProductionSegregationEngine();
+    TestProductionSegregationProcessModel();
     TestProductionTedSequence();
     TestProductionBcStack();
     TestProductionAmr();

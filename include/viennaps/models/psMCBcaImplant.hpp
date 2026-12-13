@@ -44,7 +44,6 @@ public:
     NumericType energyKeV = 50;
     NumericType dose = 1e13;
     NumericType tiltDeg = 7;
-    NumericType rotationDeg = 0;
     std::string crystalMode = "crystal"; // "crystal" | "amorphous"
     std::string channelAxis = "100";     // "100" | "110" | "111" | "none"
     int nIons = 256;
@@ -194,7 +193,6 @@ public:
   void setEnergy(NumericType e) { eng_.params().energyKeV = e; }
   void setDose(NumericType d) { eng_.params().dose = d; }
   void setTilt(NumericType t) { eng_.params().tiltDeg = t; }
-  void setRotation(NumericType r) { eng_.params().rotationDeg = r; }
   void setCrystalMode(const std::string &m) { eng_.params().crystalMode = m; }
   void setChannelAxis(const std::string &a) { eng_.params().channelAxis = a; }
   void setNumIons(int n) { eng_.params().nIons = n; }

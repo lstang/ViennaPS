@@ -1,34 +1,41 @@
 #include <vcTestAsserts.hpp>
 
 // Multiphysics Track 1 / Phase 1 smoke without full ViennaLS geometry includes.
-#include "psVersion.hpp"
-#include "fields/PhysicsField.hpp"
-#include "fields/MaterialPropertySystem.hpp"
-#include "fields/DiffusionKernel.hpp"
-#include "fields/FermiDiffusionKernel.hpp"
-#include "fields/PairDiffusionKernel.hpp"
-#include "fields/ChargedReactKernel.hpp"
-#include "fields/StressKernel.hpp"
-#include "fields/DefectClusterKernel.hpp"
-#include "fields/SundialsTimeIntegrator.hpp"
-#include "fields/GeometryFieldCoupler.hpp"
+#include "ProcessOrchestrator.hpp"
 #include "fields/AmgclSolver.hpp"
 #include "fields/BandLimitedSolver.hpp"
-#include "fields/MfemElasticityKernel.hpp"
-#include "fields/ParameterDatabase.hpp"
-#include "fields/SPERKernel.hpp"
+#include "fields/ChargedReactKernel.hpp"
+#include "fields/DefectClusterKernel.hpp"
+#include "fields/DepthProfileSeed.hpp"
+#include "fields/DiffusionEngine.hpp"
+#include "fields/DiffusionKernel.hpp"
+#include "fields/DiffusionPhysics.hpp"
+#include "fields/FermiDiffusionKernel.hpp"
+#include "fields/GeometryFieldCoupler.hpp"
 #include "fields/LocosDopingValidator.hpp"
+#include "fields/MaterialPropertySystem.hpp"
+#include "fields/MeshAttributes.hpp"
+#include "fields/MfemElasticityKernel.hpp"
+#include "fields/MovingMeshHandler.hpp"
+#include "fields/PairDiffusionKernel.hpp"
+#include "fields/ParameterDatabase.hpp"
+#include "fields/PhysicsField.hpp"
+#include "fields/SPERKernel.hpp"
+#include "fields/StressKernel.hpp"
+#include "fields/SundialsTimeIntegrator.hpp"
+#include "models/psLithography.hpp"
 #include "models/psMCBcaImplant.hpp"
 #include "models/psSilicidation.hpp"
-#include "models/psLithography.hpp"
 #include "process/psPhysicsFieldAdapter.hpp"
-#include "ProcessOrchestrator.hpp"
+#include "psVersion.hpp"
 
 #include "fields/PhysicsKernel.hpp"
 
+#include <array>
 #include <cmath>
 #include <iostream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -99,6 +106,180 @@ void RunTest() {
     VC_TEST_ASSERT(matBulk == 1);                 // Si bulk
     std::cout << "[geo-check] surfaceMat=" << matSurf << " bulkMat=" << matBulk << "\n";
   }
+
+  // MovingMeshHandler on a straight-sided mesh (no Nodes grid function).
+  // MFEM attaches Nodes only to curved meshes and no production path calls
+  // SetCurvature, so every handler must operate on the raw vertex
+  // coordinates — they used to silently no-op here.
+#ifdef VIENNAPS_HAS_MFEM
+  {
+    int mpiInitFlag = 0;
+    MPI_Initialized(&mpiInitFlag);
+    if (!mpiInitFlag)
+      mfem::Mpi::Init();
+
+    // displaceNodes: a uniform (0.1, 0) displacement must move all 9
+    // vertices of a 2x2 unit-square quad mesh by exactly 0.1 in x.
+    {
+      auto serial = std::make_unique<mfem::Mesh>(
+          mfem::Mesh::MakeCartesian2D(2, 2, mfem::Element::QUADRILATERAL,
+                                      /*generate_edges=*/false, 1.0, 1.0));
+      mfem::ParMesh pm(MPI_COMM_SELF, *serial);
+      VC_TEST_ASSERT(pm.GetNodes() == nullptr); // straight-sided premise
+      auto res = viennaps::MovingMeshHandler::displaceNodes(
+          pm, [](const double *, double *u) {
+            u[0] = 0.1;
+            u[1] = 0.0;
+          });
+      VC_TEST_ASSERT(res.nodesDisplaced == 9);
+      VC_TEST_ASSERT(std::abs(res.maxDisplacement - 0.1) < 1e-12);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(0)[0] - 0.1) < 1e-12);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(8)[0] - 1.1) < 1e-12);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(8)[1] - 1.0) < 1e-12);
+      std::cout << "[mesh-move-check] displaceNodes moved="
+                << res.nodesDisplaced << " maxDisp=" << res.maxDisplacement
+                << "\n";
+    }
+
+    // liftFreeSurface: top-row vertices (y = 1 >= 0.9) must lift by exactly
+    // 0.2; the other rows must not move.
+    {
+      auto serial = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+          2, 2, mfem::Element::QUADRILATERAL, false, 1.0, 1.0));
+      mfem::ParMesh pm(MPI_COMM_SELF, *serial);
+      auto res = viennaps::MovingMeshHandler::liftFreeSurface(pm, 0.9, 0.2);
+      VC_TEST_ASSERT(res.nodesDisplaced == 3);
+      VC_TEST_ASSERT(std::abs(res.maxDisplacement - 0.2) < 1e-12);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(6)[1] - 1.2) < 1e-12); // top row
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(3)[1] - 0.5) < 1e-12); // middle row
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(0)[1]) < 1e-12);       // bottom row
+      std::cout << "[mesh-move-check] liftFreeSurface moved="
+                << res.nodesDisplaced << "\n";
+    }
+
+    // laplacianSmooth: vertex 0 dragged to (0.2, 0) on a single-quad mesh
+    // must relax toward the neighbour average ((1+0+1)/3, (0+1+1)/3) =
+    // (2/3, 2/3); one Jacobi pass with weight 0.5 lands at
+    // 0.5*(0.2, 0) + 0.5*(2/3, 2/3) = (13/30, 1/3).
+    {
+      auto serial = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+          1, 1, mfem::Element::QUADRILATERAL, false, 1.0, 1.0));
+      mfem::ParMesh pm(MPI_COMM_SELF, *serial);
+      viennaps::MovingMeshHandler::displaceNodes(
+          pm, [](const double *x, double *u) {
+            u[0] = (x[0] < 0.25 && x[1] < 0.25) ? 0.2 : 0.0;
+            u[1] = 0.0;
+          });
+      const int it = viennaps::MovingMeshHandler::laplacianSmooth(pm, 1, 0.5);
+      VC_TEST_ASSERT(it == 1);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(0)[0] - 13.0 / 30.0) < 1e-12);
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(0)[1] - 1.0 / 3.0) < 1e-12);
+      // Vertex 1 (1,0) relaxes toward ((0.2+0+1)/3, (0+1+1)/3): x = 0.7.
+      VC_TEST_ASSERT(std::abs(pm.GetVertex(1)[0] - 0.7) < 1e-12);
+      std::cout << "[mesh-move-check] laplacianSmooth v0=("
+                << pm.GetVertex(0)[0] << "," << pm.GetVertex(0)[1] << ")\n";
+    }
+
+    // maxAspectRatio: square quads have edges 0.5 and diagonals
+    // sqrt(0.5), so the proxy must be sqrt(2) — the old NULL-Nodes path
+    // returned 1.0 here.
+    {
+      auto serial = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+          2, 2, mfem::Element::QUADRILATERAL, false, 1.0, 1.0));
+      mfem::ParMesh pm(MPI_COMM_SELF, *serial);
+      const double ar = viennaps::MovingMeshHandler::maxAspectRatio(pm);
+      VC_TEST_ASSERT(std::isfinite(ar) && ar > 0);
+      VC_TEST_ASSERT(std::abs(ar - std::sqrt(2.0)) < 1e-12);
+      VC_TEST_ASSERT(!viennaps::MovingMeshHandler::needsRemesh(pm, 5.0));
+      std::cout << "[mesh-move-check] maxAspectRatio=" << ar << "\n";
+    }
+  }
+#endif
+
+  // Depth-profile seeding validates the surface position: the seed is
+  // placed at depth = -y and rescaled to the requested dose, so a domain
+  // extending above the surface (top > 0) dilutes the seed and inflates the
+  // covered half — previously accepted silently. Contract: surface at
+  // depth-axis coordinate 0, substrate negative.
+#ifdef VIENNAPS_HAS_MFEM
+  {
+    viennaps::MeshAttributes attrs;
+    attrs.setAttributeName(1, "Si");
+    const std::vector<NumericType> seedProfile = {2, 1, 0, 0};
+    const NumericType seedDepth = 1;
+
+    // Bad: y in [-1,1] — the domain reaches one unit above the surface.
+    {
+      auto mesh = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+          4, 4, mfem::Element::TRIANGLE, false, 2.0, 2.0));
+      mesh->Transform([](const mfem::Vector &in, mfem::Vector &out) {
+        out.SetSize(2);
+        out(0) = in(0) - 1.0;
+        out(1) = in(1) - 1.0;
+      });
+      viennaps::DiffusionPhysics<NumericType> physics;
+      physics.addSpecies("Boron");
+      viennaps::DiffusionEngine<NumericType, 2> engine;
+      engine.setMesh(std::move(mesh), attrs);
+      engine.setPhysics(physics);
+      const std::array<NumericType, 4> badBounds = {-1, 1, -1, 1};
+      bool threw = false;
+      try {
+        viennaps::projectDepthProfile(engine, "Boron", seedProfile, seedDepth,
+                                      badBounds);
+      } catch (const std::exception &e) {
+        threw = true;
+        VC_TEST_ASSERT(std::string(e.what()).find("surface") !=
+                       std::string::npos);
+        std::cout << "[seed-surface-check] rejected: " << e.what() << "\n";
+      }
+      VC_TEST_ASSERT(threw);
+    }
+
+    // Good: y in [-2,0], surface exactly at 0, deep enough for depth 1.
+    // Bin centres sit at depths 0.125 and 0.375 (dz = 0.25), where the
+    // piecewise-linear seed takes the exact profile values 2 and 1; the
+    // dose-preserving rescale keeps that 2:1 ratio and pins the field
+    // integral to sum(profile) = 3.
+    {
+      auto mesh = std::make_unique<mfem::Mesh>(mfem::Mesh::MakeCartesian2D(
+          2, 16, mfem::Element::TRIANGLE, false, 1.0, 2.0));
+      mesh->Transform([](const mfem::Vector &in, mfem::Vector &out) {
+        out.SetSize(2);
+        out(0) = in(0);
+        out(1) = in(1) - 2.0;
+      });
+      viennaps::DiffusionPhysics<NumericType> physics;
+      physics.addSpecies("Boron");
+      viennaps::DiffusionEngine<NumericType, 2> engine;
+      engine.setMesh(std::move(mesh), attrs);
+      engine.setPhysics(physics);
+      const std::array<NumericType, 4> bounds = {0, 1, -2, 0};
+      const auto factor = viennaps::projectDepthProfile(
+          engine, "Boron", seedProfile, seedDepth, bounds);
+      VC_TEST_ASSERT(factor > 0);
+      const auto &gf = engine.getSolution("Boron");
+      const mfem::Mesh *m = gf.ParFESpace()->GetMesh();
+      NumericType cShallow = 0, cMid = 0;
+      for (int i = 0; i < gf.Size(); ++i) {
+        const double y = m->GetVertex(i)[1];
+        if (std::abs(y + 0.125) < 1e-9)
+          cShallow = static_cast<NumericType>(gf(i));
+        if (std::abs(y + 0.375) < 1e-9)
+          cMid = static_cast<NumericType>(gf(i));
+      }
+      VC_TEST_ASSERT(cShallow > 0 && cMid > 0);
+      VC_TEST_ASSERT(std::abs(cShallow - NumericType(2) * cMid) <=
+                     cShallow * NumericType(1e-5));
+      const auto dose = engine.getIntegral("Boron");
+      VC_TEST_ASSERT(std::abs(dose - NumericType(3)) <=
+                     NumericType(3) * NumericType(1e-5));
+      std::cout << "[seed-surface-check] compliant: c(0.125)=" << cShallow
+                << " c(0.375)=" << cMid << " dose=" << dose
+                << " factor=" << factor << "\n";
+    }
+  }
+#endif
 
   // Diffusion + Fermi + Pair + ChargedReact + stress
   {
@@ -417,6 +598,52 @@ void RunTest() {
               << " usedMFEM=" << (ek.usedMFEMSolve() ? 1 : 0)
               << " StressXX=" << fE->getTotalDose("StressXX") << "\n";
   }
+
+  // Traction attribute: setTractionAttribute(1) must restrict the traction
+  // load to boundary attribute 1 — the marker was previously never passed
+  // to AddBoundaryIntegrator, so the attribute was a dead knob and traction
+  // always loaded ALL boundaries (including the pinned essential one).
+#ifdef VIENNAPS_HAS_MFEM
+  {
+    auto makeField = [&]() {
+      auto f = std::make_shared<Field>();
+      f->setProfileSize(16);
+      f->initMeshFromBounds(0, 1, 0, 1, 12, 12);
+      return f;
+    };
+    auto fAll = makeField();
+    viennaps::MfemElasticityKernel<NumericType> all(1273.15);
+    all.setPhysicsField(fAll);
+    all.setMaterialProperties(mats);
+    all.setMismatchStrain(NumericType(0.002));
+    all.setTractionMagnitude(NumericType(5));
+    all.setup();
+    all.evolve(1.0);
+
+    auto fAttr = makeField();
+    viennaps::MfemElasticityKernel<NumericType> attr1(1273.15);
+    attr1.setPhysicsField(fAttr);
+    attr1.setMaterialProperties(mats);
+    attr1.setMismatchStrain(NumericType(0.002));
+    attr1.setTractionMagnitude(NumericType(5));
+    attr1.setTractionAttribute(1);
+    attr1.setup();
+    attr1.evolve(1.0);
+
+    VC_TEST_ASSERT(all.usedMFEMSolve());
+    VC_TEST_ASSERT(attr1.usedMFEMSolve());
+    VC_TEST_ASSERT(fAttr->getTotalDose("VonMisesStress") > 0);
+    VC_TEST_ASSERT(fAttr->getTotalDose("StressXX") != 0);
+    // Restricting the load to the bottom edge changes the load vector and
+    // hence the recovered stress vs traction on every boundary.
+    VC_TEST_ASSERT(fAttr->getTotalDose("VonMisesStress") !=
+                   fAll->getTotalDose("VonMisesStress"));
+    std::cout << "[mfem-traction-check] allBoundaries="
+              << fAll->getTotalDose("VonMisesStress")
+              << " attr1=" << fAttr->getTotalDose("VonMisesStress")
+              << " usedMFEM=" << (attr1.usedMFEMSolve() ? 1 : 0) << "\n";
+  }
+#endif
 
   // amgcl / Jacobi-CG profile diffusion solve (zero-flux ends conserve dose)
   {

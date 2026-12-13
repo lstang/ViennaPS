@@ -81,7 +81,10 @@ public:
   }
 
   /// ALE-style node displacement. `disp(x, u)` writes displacement into u
-  /// given physical coordinates x (length SpaceDimension).
+  /// given physical coordinates x (length SpaceDimension). Curved meshes
+  /// move their Nodes grid function; straight-sided meshes (Nodes == NULL)
+  /// move the raw vertex coordinates, so the displacement is never silently
+  /// dropped.
   static MeshMoveResult
   displaceNodes(mfem::ParMesh &mesh,
                 const std::function<void(const double *x, double *u)> &disp) {
@@ -92,11 +95,9 @@ public:
     std::vector<double> u(static_cast<std::size_t>(sdim), 0.0);
 
     mfem::GridFunction *nodes = mesh.GetNodes();
-    if (!nodes)
-      return r;
     for (int v = 0; v < nv; ++v) {
       for (int d = 0; d < sdim; ++d)
-        x[static_cast<std::size_t>(d)] = (*nodes)(v * sdim + d);
+        x[static_cast<std::size_t>(d)] = vertexCoord(mesh, nodes, v, d);
       for (int d = 0; d < sdim; ++d)
         u[static_cast<std::size_t>(d)] = 0.0;
       disp(x.data(), u.data());
@@ -109,7 +110,7 @@ public:
       for (int d = 0; d < sdim; ++d)
         x[static_cast<std::size_t>(d)] += u[static_cast<std::size_t>(d)];
       for (int d = 0; d < sdim; ++d)
-        (*nodes)(v * sdim + d) = x[static_cast<std::size_t>(d)];
+        setVertexCoord(mesh, nodes, v, d, x[static_cast<std::size_t>(d)]);
       ++r.nodesDisplaced;
       if (mag > r.maxDisplacement)
         r.maxDisplacement = mag;
@@ -130,7 +131,9 @@ public:
     });
   }
 
-  /// Laplacian node smoothing (Jacobi average of neighbors).
+  /// Laplacian node smoothing (Jacobi average of neighbors). Works on
+  /// curved meshes (Nodes grid function) and straight-sided meshes (raw
+  /// vertex coordinates).
   static int laplacianSmooth(mfem::ParMesh &mesh, int iterations = 2,
                              double weight = 0.5) {
     if (iterations <= 0)
@@ -140,11 +143,10 @@ public:
     std::vector<double> x(static_cast<std::size_t>(nv * sdim));
     std::vector<double> xnew(x.size());
     mfem::GridFunction *nodes = mesh.GetNodes();
-    if (!nodes)
-      return 0;
     for (int v = 0; v < nv; ++v)
       for (int d = 0; d < sdim; ++d)
-        x[static_cast<std::size_t>(v * sdim + d)] = (*nodes)(v * sdim + d);
+        x[static_cast<std::size_t>(v * sdim + d)] =
+            vertexCoord(mesh, nodes, v, d);
 
     // Element-local averaging graph.
     std::vector<std::vector<int>> adj(static_cast<std::size_t>(nv));
@@ -178,17 +180,18 @@ public:
     }
     for (int v = 0; v < nv; ++v)
       for (int d = 0; d < sdim; ++d)
-        (*nodes)(v * sdim + d) = x[static_cast<std::size_t>(v * sdim + d)];
+        setVertexCoord(mesh, nodes, v, d,
+                       x[static_cast<std::size_t>(v * sdim + d)]);
     mesh.ExchangeFaceNbrData();
     return iterations;
   }
 
-  /// Max element aspect proxy: max edge / min edge over elements.
+  /// Max element aspect proxy: max edge / min edge over elements. Works on
+  /// curved meshes (Nodes grid function) and straight-sided meshes (raw
+  /// vertex coordinates).
   static double maxAspectRatio(mfem::ParMesh &mesh) {
     double worst = 1.0;
     mfem::GridFunction *nodes = mesh.GetNodes();
-    if (!nodes)
-      return worst;
     const int sdim = mesh.SpaceDimension();
     for (int e = 0; e < mesh.GetNE(); ++e) {
       mfem::Array<int> v;
@@ -199,10 +202,10 @@ public:
       for (int i = 0; i < v.Size(); ++i) {
         double xi[3] = {0, 0, 0}, xj[3] = {0, 0, 0};
         for (int d = 0; d < sdim; ++d)
-          xi[d] = (*nodes)(v[i] * sdim + d);
+          xi[d] = vertexCoord(mesh, nodes, v[i], d);
         for (int j = i + 1; j < v.Size(); ++j) {
           for (int d = 0; d < sdim; ++d)
-            xj[d] = (*nodes)(v[j] * sdim + d);
+            xj[d] = vertexCoord(mesh, nodes, v[j], d);
           double L2 = 0.0;
           for (int d = 0; d < sdim; ++d) {
             const double dx = xi[d] - xj[d];
@@ -227,6 +230,25 @@ public:
 
 private:
   bool interfaceOnly_ = false;
+
+#ifdef VIENNAPS_HAS_MFEM
+  /// Vertex coordinate access. Curved meshes keep coordinates in the Nodes
+  /// grid function; straight-sided meshes have none (MFEM attaches Nodes
+  /// only via SetCurvature or curved input), so read and write the raw
+  /// vertex array from GetVertex instead of silently no-oping.
+  static double vertexCoord(const mfem::ParMesh &mesh,
+                            const mfem::GridFunction *nodes, int v, int d) {
+    return nodes ? (*nodes)(v * mesh.SpaceDimension() + d)
+                 : mesh.GetVertex(v)[d];
+  }
+  static void setVertexCoord(mfem::ParMesh &mesh, mfem::GridFunction *nodes,
+                             int v, int d, double value) {
+    if (nodes)
+      (*nodes)(v *mesh.SpaceDimension() + d) = value;
+    else
+      mesh.GetVertex(v)[d] = value;
+  }
+#endif
 };
 
 } // namespace viennaps

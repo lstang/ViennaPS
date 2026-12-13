@@ -20,12 +20,16 @@
 ///
 /// Inputs are validated before any field is touched: the profile must be
 /// non-empty with finite, non-negative samples, `depthMax` must be finite
-/// and positive, and the depth extent of `bounds` must cover `depthMax` —
-/// otherwise the seed would be truncated and the dose invariant would not
-/// hold. The function throws `std::runtime_error` naming the species, the
-/// required depth and the declared depth when the range exceeds the mesh.
-/// It also throws when the projected field has a non-positive integral
-/// (nothing to rescale from).
+/// and positive, the depth extent of `bounds` must cover `depthMax`, and
+/// the depth axis must end at the surface (top = 0): a domain extending
+/// above the surface leaves a zero-seeded region and the dose rescale then
+/// inflates the covered part, while a top below the surface clips the
+/// shallowest bins — both silently distort the spatial profile while the
+/// dose invariant still holds. The function throws `std::runtime_error`
+/// naming the species, the required depth and the declared depth when the
+/// range exceeds the mesh, and naming the offending bounds when the
+/// surface position is violated. It also throws when the projected field
+/// has a non-positive integral (nothing to rescale from).
 ///
 /// Without MFEM the header is empty.
 
@@ -46,8 +50,10 @@ namespace viennaps {
 /// Project `profile` onto `species` as a function of physical depth, then
 /// rescale the field so its integral equals `sum(profile)`. `bounds` is the
 /// engine mesh box ({xMin, xMax, yMin, yMax(, zMin, zMax)}); its extent
-/// along the depth axis (`D-1`) must be at least `depthMax`. Returns the
-/// applied rescale factor. See the header comment for the full contract.
+/// along the depth axis (`D-1`) must be at least `depthMax`, and its top
+/// must be the surface (depth-axis coordinate 0, substrate negative).
+/// Returns the applied rescale factor. See the header comment for the full
+/// contract.
 template <class NumericType, int D>
 NumericType projectDepthProfile(DiffusionEngine<NumericType, D> &engine,
                                 const std::string &species,
@@ -75,6 +81,29 @@ NumericType projectDepthProfile(DiffusionEngine<NumericType, D> &engine,
         " but the mesh is only " +
         std::to_string(static_cast<double>(declaredDepth)) +
         " deep along the depth axis; build a deeper mesh");
+
+  // Surface-position contract: the surface sits at depth-axis coordinate 0
+  // and the substrate extends into negative coordinates, so the domain must
+  // END at the surface (top = 0). A top above 0 leaves a zero-seeded region
+  // above the surface and the dose rescale inflates the covered part; a top
+  // below 0 clips the shallowest bins. Both silently distort the spatial
+  // profile while the dose invariant holds, so reject them. The tolerance
+  // only absorbs floating-point noise from mesh construction (~1e-15
+  // relative); genuine surface offsets are O(depthMax), many orders larger.
+  const NumericType depthTop = bounds[2 * (D - 1) + 1];
+  const NumericType depthBottom = bounds[2 * (D - 1)];
+  const NumericType surfaceTol =
+      NumericType(1e-9) *
+      std::max(std::max(NumericType(1), depthMax),
+               std::max(std::abs(depthTop), std::abs(depthBottom)));
+  if (!(std::abs(depthTop) <= surfaceTol))
+    throw std::runtime_error(
+        "projectDepthProfile: surface-position violation for species '" +
+        species +
+        "': the depth axis must end at the surface (top = 0, "
+        "substrate negative), but the bounds span depth-axis [" +
+        std::to_string(static_cast<double>(depthBottom)) + ", " +
+        std::to_string(static_cast<double>(depthTop)) + "]");
 
   const NumericType dz = depthMax / static_cast<NumericType>(profile.size());
   engine.initializeSpecies(

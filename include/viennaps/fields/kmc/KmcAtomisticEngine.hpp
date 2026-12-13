@@ -84,22 +84,60 @@ public:
   }
   const KmcParameters &parameters() const { return params_; }
 
+  // -- Event-affecting configuration ---------------------------------------
+  // Every setter below changes what buildSiteEvents() generates (rates,
+  // event types, or the deposited species), so each invalidates the
+  // per-site event cache. Without the reset, a flag flipped after the
+  // first step() leaves stale lists on untouched sites - e.g. newly
+  // enabled Deposit/Desorb events are never generated there. Rebuilds are
+  // cheap; these setters are pre-run configuration by intent.
+  //
+  // The derived caches are eventsBySite_/siteTotalRates_/fenwick_, all
+  // rebuilt by buildAllSiteEvents(), so fenwickInitialized_ = false is
+  // the complete invalidation. setGrowthSpecies only changes the
+  // apply()-time deposit species, not cached rates; the reset keeps the
+  // contract uniform.
+  //
   /// Ge mole fraction for Deposit events: the deposited species is KmcGe
   /// with probability xGe, else growthSpecies_; the deposit rate is scaled
   /// by the Ge growth factor (1 - 0.3*xGe) like KmcEpitaxyModel.
-  void setGeFraction(double x) { xGe_ = std::clamp(x, 0.0, 1.0); }
+  void setGeFraction(double x) {
+    xGe_ = std::clamp(x, 0.0, 1.0);
+    fenwickInitialized_ = false;
+  }
   double geFraction() const { return xGe_; }
   /// Deposit candidates need at least this many occupied neighbors.
-  void setMinCoordination(int c) { minCoord_ = std::max(0, c); }
+  void setMinCoordination(int c) {
+    minCoord_ = std::max(0, c);
+    fenwickInitialized_ = false;
+  }
   /// Require deposit sites to pass KmcVisibility::isVisible (z-buffer).
-  void setVisibilityEnabled(bool on) { visibility_ = on; }
+  void setVisibilityEnabled(bool on) {
+    visibility_ = on;
+    fenwickInitialized_ = false;
+  }
   bool diamondNeighbors() const { return diamond_; }
 
-  void setDiamondNeighbors(bool on) { diamond_ = on; }
-  void setRecombinationEnabled(bool on) { recomb_ = on; }
-  void setClusteringEnabled(bool on) { cluster_ = on; }
-  void setEpitaxyEnabled(bool on) { epitaxy_ = on; }
-  void setGrowthSpecies(int code) { growthSpecies_ = code; }
+  void setDiamondNeighbors(bool on) {
+    diamond_ = on;
+    fenwickInitialized_ = false;
+  }
+  void setRecombinationEnabled(bool on) {
+    recomb_ = on;
+    fenwickInitialized_ = false;
+  }
+  void setClusteringEnabled(bool on) {
+    cluster_ = on;
+    fenwickInitialized_ = false;
+  }
+  void setEpitaxyEnabled(bool on) {
+    epitaxy_ = on;
+    fenwickInitialized_ = false;
+  }
+  void setGrowthSpecies(int code) {
+    growthSpecies_ = code;
+    fenwickInitialized_ = false;
+  }
 
   double time() const { return time_; }
   int steps() const { return steps_; }
