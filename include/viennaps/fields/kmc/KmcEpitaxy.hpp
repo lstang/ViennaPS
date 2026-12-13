@@ -72,8 +72,10 @@ public:
     return deposited;
   }
 
-  /// Surface segregation: swap subsurface Ge-rich (species 5) with surface Si.
-  int surfaceSegregate(KmcLattice &lat, int geCode = 5, int siCode = 2) {
+  /// Surface segregation: swap subsurface Ge-rich (species 5) with
+  /// deposited surface Si (species 4).
+  int surfaceSegregate(KmcLattice &lat, int geCode = KmcGe,
+                       int siCode = KmcSi) {
     int swaps = 0;
     if (surfSeg_ <= 0.0)
       return 0;
@@ -98,8 +100,8 @@ public:
     return swaps;
   }
 
-  /// Twin defect: mark a surface site with twin code (6) at low probability.
-  int formTwin(KmcLattice &lat, int twinCode = 6) {
+  /// Twin defect: mark a surface site with twin code (7) at low probability.
+  int formTwin(KmcLattice &lat, int twinCode = KmcTwin) {
     int n = 0;
     for (int j = 0; j < lat.ny(); ++j)
       for (int i = 0; i < lat.nx(); ++i) {

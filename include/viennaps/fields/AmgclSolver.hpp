@@ -155,7 +155,7 @@ inline AmgclSolveResult solveCSR(const CsrMatrix& A, const std::vector<double>& 
     for (int i = 0; i < A.n; ++i) p[i] = z[i] + beta * p[i];
     rz = rzNew;
   }
-  res.ok = rel < tol * 10 || it > 0;
+  res.ok = rel < tol;
   res.iters = it;
   res.residual = rel;
   res.usedAmgcl = false;
@@ -170,14 +170,20 @@ inline AmgclSolveResult solveProfileDiffusion(std::vector<NumericType>& profile,
                                               NumericType Ddt, double tol = 1e-8) {
   const int n = static_cast<int>(profile.size());
   if (n < 2) return {};
-  // (M + dt D K) c_new = M c_old  with lumped mass, 1D K Laplacian
+  // (M + dt D K) c_new = M c_old with lumped mass and zero-flux ends.
+  // Interior rows have two neighbours (diagonal 1+2a); end rows have one
+  // (1+a), otherwise the boundary bins absorb dose and the solve stops
+  // being dose-conserving.
   CsrMatrix A = makeLaplacian1D(n, 2.0);
-  // Scale off-diagonals by -Ddt, diagonal by 1+2*Ddt
   double a = static_cast<double>(std::max(NumericType(0), Ddt));
   for (int i = 0; i < n; ++i) {
+    int neighbours = 0;
+    for (int j = A.ptr[i]; j < A.ptr[i + 1]; ++j)
+      if (A.col[j] != i)
+        ++neighbours;
     for (int j = A.ptr[i]; j < A.ptr[i + 1]; ++j) {
       if (A.col[j] == i)
-        A.val[j] = 1.0 + 2.0 * a;
+        A.val[j] = 1.0 + a * neighbours;
       else
         A.val[j] = -a;
     }

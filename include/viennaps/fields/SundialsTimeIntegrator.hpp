@@ -99,8 +99,16 @@ public:
   /// (production path). Falls back to profile pack if GF missing.
   void setUseMfemDofs(bool v) { preferMfemDofs_ = v; }
 
+  /// Packed dofs used by the last CVODE call (0 when the explicit path ran).
+  int lastNeq() const { return lastNeq_; }
+
+  /// True when the last CVODE call reached tf (false after a fallback).
+  bool lastCVODESucceeded() const { return lastCvodeOk_; }
+
   void evolve(NumericType t0, NumericType tf, NumericType dt) {
     std::cout << "[SundialsTimeIntegrator] Evolving from t=" << t0 << " to " << tf << "\n";
+    lastNeq_ = 0;
+    lastCvodeOk_ = false;
 
     for (auto& k : kernels_) {
       if (k) k->setup();
@@ -118,6 +126,8 @@ private:
   std::shared_ptr<PhysicsField<NumericType>> field_;
   bool preferFieldState_ = true;
   bool preferMfemDofs_ = false;
+  int lastNeq_ = 0;
+  bool lastCvodeOk_ = false;
 
   void evolveExplicit(NumericType t0, NumericType tf, NumericType dt) {
     NumericType t = t0;
@@ -140,6 +150,7 @@ private:
         preferFieldState_ && field_ && field_->getStateSize() > 0;
 
     // Cap dense CVODE size for demo stability; large states use banded proxy via profile subsample
+    const int maxDense = 256;
     int neq = 0;
     std::vector<NumericType> packed;
     std::size_t packStride = 1; // subsample every packStride profile bins if needed
@@ -164,7 +175,6 @@ private:
       if (!usedMfemDofs) packed = field_->packState();
       neq = static_cast<int>(packed.size());
       // Dense SUNDIALS is O(n^3); cap for smoke tests
-      const int maxDense = 256;
       if (neq > maxDense) {
         packStride = static_cast<std::size_t>((neq + maxDense - 1) / maxDense);
         std::vector<NumericType> reduced;
@@ -177,8 +187,13 @@ private:
                   << packStride << " neq=" << neq << "\n";
       }
     } else {
-      neq = std::max(1, static_cast<int>(kernels_.size()));
+      // The kernel-scalar CVODE state is never written back to the kernels,
+      // so a CVODE run would not advance the actual state. The explicit path
+      // does, over the full interval.
+      evolveExplicit(t0, tf, dt);
+      return;
     }
+    lastNeq_ = neq;
 
     SUNContext sunctx = nullptr;
     if (SUNContext_Create(SUN_COMM_NULL, &sunctx) != SUN_SUCCESS) {
@@ -235,19 +250,33 @@ private:
     udata.useFieldState = useField;
     CVodeSetUserData(cvode_mem, static_cast<SundialsUserDataBase*>(&udata));
 
-    // Dense LS only for modest neq
+    // Dense direct solver for every size the subsampling cap produces.
+    // CVODE has no Jacobian fallback: CVodeSetLinearSolver(mem, NULL, NULL)
+    // returns CVLS_ILL_INPUT and attaches nothing, so every following CVode
+    // call fails. (SUNDIALS >= 6 removed CVodeSetIterType/CV_FUNCTIONAL;
+    // fixed-point iteration needs an explicit SUNNonlinearSolver.) If the
+    // dense allocation fails, use the explicit path.
     SUNMatrix A = nullptr;
     SUNLinearSolver LS = nullptr;
-    if (neq <= 64) {
+    bool lsAttached = false;
+    if (neq <= maxDense) {
       A = SUNDenseMatrix(neq, neq, sunctx);
-      LS = SUNLinSol_Dense(y, A, sunctx);
-      if (A && LS) CVodeSetLinearSolver(cvode_mem, LS, A);
-    } else {
-      // Fixed-point / functional iteration without dense Jacobian for larger neq
-      CVodeSetLinearSolver(cvode_mem, nullptr, nullptr);
-      // Use Adams + functional for nonstiff large systems if BDF needs LS
-      // Keep BDF; CVODE will use internal difference quotient with iterative method
-      // Fallback: if no LS, switch to explicit after first failure
+      LS = A ? SUNLinSol_Dense(y, A, sunctx) : nullptr;
+      lsAttached =
+          LS != nullptr && CVodeSetLinearSolver(cvode_mem, LS, A) == CV_SUCCESS;
+    }
+    if (!lsAttached) {
+      std::cout << "[SundialsTimeIntegrator] No dense linear solver for neq="
+                << neq << ", falling back to explicit\n";
+      if (LS)
+        SUNLinSolFree(LS);
+      if (A)
+        SUNMatDestroy(A);
+      CVodeFree(&cvode_mem);
+      N_VDestroy(y);
+      SUNContext_Free(&sunctx);
+      evolveExplicit(t0, tf, dt);
+      return;
     }
 
     sunrealtype t = static_cast<sunrealtype>(t0);
@@ -290,18 +319,26 @@ private:
       std::cout << "[SundialsTimeIntegrator] Unpacked CVODE state into PhysicsField\n";
     }
 
-    // One explicit kernel pass for side-effect species (clusters, stress bookkeeping)
-    NumericType remaining = static_cast<NumericType>(dt) * 0.1;
-    for (auto& k : kernels_) {
-      if (k) k->evolve(remaining);
+    // One explicit kernel pass for side-effect species (clusters, stress
+    // bookkeeping). After a successful integration the state is already at
+    // tf and an extra pass would over-integrate by 10% of a step; only the
+    // failure path needs it. Kernel-scalar mode uses the explicit path.
+    if (!cvodeOk) {
+      NumericType remaining = static_cast<NumericType>(dt) * 0.1;
+      for (auto &k : kernels_) {
+        if (k)
+          k->evolve(remaining);
+      }
+      if (field_)
+        field_->evolve(remaining);
     }
-    if (field_) field_->evolve(remaining);
 
     if (LS) SUNLinSolFree(LS);
     if (A) SUNMatDestroy(A);
     CVodeFree(&cvode_mem);
     N_VDestroy(y);
     SUNContext_Free(&sunctx);
+    lastCvodeOk_ = cvodeOk;
 
     std::cout << "[SundialsTimeIntegrator] CVODE completed " << stepCount
               << " steps to t=" << t

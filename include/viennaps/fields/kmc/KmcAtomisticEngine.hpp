@@ -543,11 +543,11 @@ public:
   }
 };
 
-/// Amorphous pocket: mark a cubic region as amorphous species (code 7).
+/// Amorphous pocket: mark a cubic region as amorphous species (code 8).
 class KmcAmorphousPocket {
 public:
   static int implant(KmcLattice &lat, int i0, int j0, int k0, int r,
-                     int amorphCode = 7) {
+                     int amorphCode = KmcAmorphous) {
     int n = 0;
     for (int k = k0 - r; k <= k0 + r; ++k)
       for (int j = j0 - r; j <= j0 + r; ++j)

@@ -264,8 +264,71 @@ void RunTest() {
     integ.evolve(0.0, 60.0, 20.0);
     auto doseAfter = f2->getTotalDose("Dopant");
     VC_TEST_ASSERT(doseAfter > 0);
+    VC_TEST_ASSERT(integ.lastNeq() == 48);
+    VC_TEST_ASSERT(integ.lastCVODESucceeded());
     std::cout << "[cvode-field-check] Dopant dose " << doseBefore << " -> " << doseAfter
               << " stateSize=" << f2->getStateSize() << "\n";
+  }
+
+  // CVODE dense-state band 65..256: the subsampling cap is 256 and the
+  // default PhysicsField profile is 128, so this band must integrate to tf.
+  // A missing linear solver used to make every CVode call fail silently and
+  // leave the field with a single 0.1*dt explicit pass.
+  {
+    auto f3 = std::make_shared<Field>();
+    f3->setProfileSize(128);
+    std::vector<NumericType> half(128, NumericType(0));
+    for (int i = 0; i < 64; ++i)
+      half[i] = NumericType(1e12 / 64.0);
+    f3->injectImplantProfile("Dopant", half);
+
+    viennaps::SundialsTimeIntegrator<NumericType> integ3;
+    integ3.setPhysicsField(f3);
+    integ3.setUseFieldState(true);
+    auto k3 = std::make_shared<viennaps::DiffusionKernel<NumericType>>("Dopant",
+                                                                       1273.15);
+    k3->setPhysicsField(f3);
+    integ3.addKernel(k3);
+    const auto doseBefore3 = f3->getTotalDose("Dopant");
+    integ3.evolve(0.0, 600.0, 20.0);
+    const auto doseAfter3 = f3->getTotalDose("Dopant");
+    VC_TEST_ASSERT(integ3.lastNeq() == 128);
+    VC_TEST_ASSERT(integ3.lastCVODESucceeded());
+    VC_TEST_ASSERT(std::abs(doseAfter3 - doseBefore3) <
+                   doseBefore3 * NumericType(1e-4));
+
+    // Reference: the same discrete operator (Dscale=1e-2) stepped explicitly
+    // over the same 600 s in 30 x 20 s. Both paths must move the same dose
+    // fraction across the interface; a silent short integration (0.1*dt)
+    // would land near zero and fail the relative bound below.
+    auto fRef = std::make_shared<Field>();
+    fRef->setProfileSize(128);
+    fRef->injectImplantProfile("Dopant", half);
+    auto kRef = std::make_shared<viennaps::DiffusionKernel<NumericType>>(
+        "Dopant", 1273.15);
+    kRef->setPhysicsField(fRef);
+    kRef->setup();
+    for (int i = 0; i < 30; ++i)
+      kRef->evolve(NumericType(20.0));
+
+    auto upperFraction = [](const Field &f) {
+      const auto &p = f.getProfile("Dopant");
+      NumericType upper = 0, total = 0;
+      for (std::size_t i = 0; i < p.size(); ++i) {
+        total += p[i];
+        if (i >= p.size() / 2)
+          upper += p[i];
+      }
+      return total > 0 ? upper / total : NumericType(0);
+    };
+    const auto fracCvode = upperFraction(*f3);
+    const auto fracRef = upperFraction(*fRef);
+    VC_TEST_ASSERT(fracRef > NumericType(1e-3));
+    VC_TEST_ASSERT(std::abs(fracCvode - fracRef) < fracRef * NumericType(0.25));
+    std::cout << "[cvode-band-check] neq=" << integ3.lastNeq()
+              << " cvodeOk=" << integ3.lastCVODESucceeded() << " dose "
+              << doseBefore3 << " -> " << doseAfter3
+              << " upperFrac cvode=" << fracCvode << " ref=" << fracRef << "\n";
   }
 
   // --- Oxidation adapter (field-only path for OED / dopant / stress hooks) ---
@@ -349,23 +412,35 @@ void RunTest() {
     ek.evolve(1.0);
     VC_TEST_ASSERT(fE->getTotalDose("VonMisesStress") > 0);
     VC_TEST_ASSERT(fE->getTotalDose("StressXX") != 0 || fE->getTotalDose("HydrostaticStress") > 0);
-    std::cout << "[mfem-elastic-check] vonMises=" << fE->getTotalDose("VonMisesStress")
+    std::cout << "[mfem-elastic-check] vonMises="
+              << fE->getTotalDose("VonMisesStress")
               << " usedMFEM=" << (ek.usedMFEMSolve() ? 1 : 0)
               << " StressXX=" << fE->getTotalDose("StressXX") << "\n";
   }
 
-  // amgcl / Jacobi-CG profile diffusion solve
+  // amgcl / Jacobi-CG profile diffusion solve (zero-flux ends conserve dose)
   {
     std::vector<NumericType> prof(32, 0);
     prof[8] = NumericType(1e12);
+    const NumericType doseBefore = NumericType(1e12);
     auto ar = viennaps::solveProfileDiffusion(prof, NumericType(0.25));
     VC_TEST_ASSERT(ar.ok);
     NumericType sum = 0;
-    for (auto v : prof) sum += v;
-    VC_TEST_ASSERT(sum > 0);
+    for (auto v : prof)
+      sum += v;
+    VC_TEST_ASSERT(std::abs(sum - doseBefore) < doseBefore * NumericType(1e-4));
+    // A uniform profile must stay uniform: absorbing end rows (1+2a at the
+    // boundary) would decay both end bins and lose ~2% of the dose here.
+    std::vector<NumericType> uniform(32, NumericType(1.0));
+    auto arU = viennaps::solveProfileDiffusion(uniform, NumericType(0.25));
+    VC_TEST_ASSERT(arU.ok);
+    NumericType sumU = 0;
+    for (auto v : uniform)
+      sumU += v;
+    VC_TEST_ASSERT(std::abs(sumU - NumericType(32)) < NumericType(1e-2));
     std::cout << "[amgcl-check] ok=" << ar.ok << " usedAmgcl=" << ar.usedAmgcl
               << " iters=" << ar.iters << " residual=" << ar.residual
-              << " sum=" << sum << "\n";
+              << " sum=" << sum << " uniformSum=" << sumU << "\n";
   }
 
   // Domain material-map live coupling (layer stack sampler)

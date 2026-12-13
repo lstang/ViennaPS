@@ -1445,7 +1445,42 @@ void TestParityGapClosures() {
     KmcEpitaxyModel epi;
     const int n = epi.coordinationGrow(lat, 2, 1);
     VC_TEST_ASSERT(n > 0);
-    VC_TEST_ASSERT(epi.formTwin(lat) >= 0);
+    // Deterministic twin marking: one occupied layer, so (0,0,0) is the
+    // topmost site of its column and (i+j+k)%7==0 selects it.
+    KmcLattice twinLat;
+    twinLat.resize(4, 4, 4);
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) {
+        twinLat.at(i, j, 0).occupied = true;
+        twinLat.at(i, j, 0).species = KmcSi;
+      }
+    const int twinCount = epi.formTwin(twinLat);
+    VC_TEST_ASSERT(twinCount > 0);
+    VC_TEST_ASSERT(twinLat.at(0, 0, 0).species == KmcTwin);
+    int marked = 0;
+    for (int k = 0; k < twinLat.nz(); ++k)
+      for (int j = 0; j < twinLat.ny(); ++j)
+        for (int i = 0; i < twinLat.nx(); ++i)
+          if (twinLat.at(i, j, k).species == KmcTwin)
+            ++marked;
+    VC_TEST_ASSERT(marked == twinCount);
+
+    // Surface segregation needs a deposited Si surface (species 4); the old
+    // default siCode=2 (vacancy) could never match.
+    KmcEpitaxyModel segModel;
+    segModel.setSurfaceSegregation(1.0);
+    KmcLattice segLat;
+    segLat.resize(2, 2, 2);
+    for (int i = 0; i < 2; ++i)
+      for (int j = 0; j < 2; ++j) {
+        segLat.at(i, j, 0).occupied = true;
+        segLat.at(i, j, 0).species = KmcGe;
+        segLat.at(i, j, 1).occupied = true;
+        segLat.at(i, j, 1).species = KmcSi;
+      }
+    VC_TEST_ASSERT(segModel.surfaceSegregate(segLat) == 4);
+    VC_TEST_ASSERT(segLat.at(0, 0, 1).species == KmcGe);
+    VC_TEST_ASSERT(segLat.at(0, 0, 0).species == KmcSi);
   }
 
   // ZZ / threshold / melt FEM / GeB / IDW / amorphous / runtime AMR / subcycle.
@@ -1470,7 +1505,9 @@ void TestParityGapClosures() {
     lat.at(1, 1, 1).species = 1;
     auto idw = KmcDeatomize::deatomizeIDW(lat, 1, 8);
     VC_TEST_ASSERT(idw.size() == 8);
-    VC_TEST_ASSERT(KmcAmorphousPocket::implant(lat, 2, 2, 2, 1) > 0);
+    const int amorphCount = KmcAmorphousPocket::implant(lat, 2, 2, 2, 1);
+    VC_TEST_ASSERT(amorphCount > 0);
+    VC_TEST_ASSERT(lat.at(2, 2, 2).species == KmcAmorphous);
 
     MeshAttributes attrs;
     attrs.setAttributeName(1, "Si");
